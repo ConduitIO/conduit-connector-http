@@ -63,6 +63,7 @@ func TestSource_RefusesSendersThatCannotReplay(t *testing.T) {
 		{"github", map[string]string{"sender.profile": "github"}, CodeSenderCannotReplay},
 		{"slack", map[string]string{"sender.profile": "slack"}, CodeSenderRetryWindowShort},
 		{"custom retryless", map[string]string{"sender.retryWindow": "0s"}, CodeSenderCannotReplay},
+		{"custom negative window", map[string]string{"sender.retryWindow": "-1h"}, CodeSenderCannotReplay},
 		{"custom short window", map[string]string{"sender.retryWindow": "30m"}, CodeSenderRetryWindowShort},
 		{"custom window below a raised minimum", map[string]string{"sender.retryWindow": "2h", "minSenderRetryWindow": "6h"}, CodeSenderRetryWindowShort},
 		{"unknown", map[string]string{"sender.profile": "bento"}, httpcore.CodeConfigInvalid},
@@ -90,6 +91,31 @@ func TestSource_RefusesShortRetryWindow(t *testing.T) {
 	if code, _ := openRefused(t, map[string]string{"sender.retryWindow": "59m"}); code != CodeSenderRetryWindowShort {
 		t.Fatalf("code %s", code)
 	}
+}
+
+// A custom sender that never retries (or whose window is negative, or whose
+// floor was lowered to nothing) would lose every event on a 503. None of them
+// may open, whatever minSenderRetryWindow says.
+func TestSource_RefusesLoweredRetryWindowFloor(t *testing.T) {
+	for _, over := range []map[string]string{
+		{"sender.retryWindow": "0s", "minSenderRetryWindow": "0s"},
+		{"sender.retryWindow": "0s", "minSenderRetryWindow": "-1h"},
+		{"sender.retryWindow": "-5m", "minSenderRetryWindow": "-1h"},
+		{"sender.retryWindow": "1m", "minSenderRetryWindow": "1s"},
+		{"sender.retryWindow": "14m", "minSenderRetryWindow": "14m"},
+		{"sender.retryWindow": "1h", "minSenderRetryWindow": "0s"},
+	} {
+		code, phase := openRefused(t, over)
+		if phase != "configure" {
+			t.Fatalf("%v: refused only at %s; Validate must refuse it", over, phase)
+		}
+		if code != httpcore.CodeConfigInvalid && code != CodeSenderCannotReplay && code != CodeSenderRetryWindowShort {
+			t.Fatalf("%v: code %s", over, code)
+		}
+	}
+	// The floor itself is allowed.
+	h := newHarness(t, map[string]string{"sender.retryWindow": "15m", "minSenderRetryWindow": "15m"})
+	_ = h
 }
 
 func TestSource_RefusesAckTimeoutAtDeadline(t *testing.T) {

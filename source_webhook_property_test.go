@@ -131,3 +131,35 @@ func newHarnessQuiet(rt *rapid.T, over map[string]string) *whHarness {
 	}
 	return &whHarness{t: &testing.T{}, inner: inner, src: src, ctx: ctx, cancel: cancel, url: "http://" + inner.webhook.Addr()}
 }
+
+// TestWebhook_UnackedRequestNeverGetsTwoXX_RecordedSequence replays, as a plain
+// test, the sequence a rapid run once recorded as a failure: requests of 1, 1
+// and 2 records; acks for r2.1, r1.0 and r2.0 in that order; r0.0 never acked.
+// The failure file came from running the property against a deliberately broken
+// build (the mutant that answers 2xx on enqueue, which the headline test, the
+// SIGKILL test and this property are all required to catch). It does not
+// reproduce on the real code; this keeps the exact sequence under test.
+func TestWebhook_UnackedRequestNeverGetsTwoXX_RecordedSequence(t *testing.T) {
+	h := newHarness(t, map[string]string{"batchMode": "ndjson", "ackTimeout": "9s", "shutdownGrace": "30s", "maxPending": "64"})
+	chans := []<-chan result{h.post("r0.0", nil), h.post("r1.0", nil), h.post("r2.0\nr2.1", nil)}
+	recs := map[string]opencdc.Record{}
+	for i := 0; i < 4; i++ {
+		rec := h.mustRead()
+		recs[string(rec.Payload.After.Bytes())] = rec
+	}
+	for _, name := range []string{"r2.1", "r1.0", "r2.0"} {
+		h.ack(recs[name])
+	}
+	for _, i := range []int{1, 2} {
+		if r := expect(t, chans[i], 3*time.Second); !is2xx(r) {
+			t.Fatalf("request %d fully acked but got %+v", i, r)
+		}
+	}
+	if r, p := pending(chans[0], 300*time.Millisecond); !p {
+		t.Fatalf("request 0 has an unacked record but got %+v", r)
+	}
+	_ = h.src.Teardown(context.Background())
+	if r := expect(t, chans[0], 3*time.Second); r.status != http.StatusServiceUnavailable {
+		t.Fatalf("request 0 after teardown got %+v, want 503", r)
+	}
+}

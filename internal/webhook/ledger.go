@@ -79,7 +79,7 @@ func (c *ackedCache) get(key string, now time.Time) ([32]byte, bool) {
 	if !ok {
 		return [32]byte{}, false
 	}
-	it := el.Value.(cacheItem) //nolint:forcetypeassert // only cacheItem is stored
+	it := el.Value.(cacheItem)
 	if now.Sub(it.at) > c.window {
 		c.remove(el)
 		return [32]byte{}, false
@@ -89,7 +89,7 @@ func (c *ackedCache) get(key string, now time.Time) ([32]byte, bool) {
 }
 
 func (c *ackedCache) remove(el *list.Element) {
-	delete(c.items, el.Value.(cacheItem).key) //nolint:forcetypeassert // only cacheItem is stored
+	delete(c.items, el.Value.(cacheItem).key)
 	c.ll.Remove(el)
 }
 

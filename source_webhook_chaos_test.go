@@ -48,7 +48,11 @@ func TestWebhookChaosChild(t *testing.T) {
 	dir := os.Getenv(chaosEnvDir)
 	stuck := os.Getenv(chaosEnvStuck) == "1"
 	h := newHarness(t, map[string]string{"ackTimeout": "6s", "shutdownGrace": "1s"})
-	log, err := os.OpenFile(filepath.Join(dir, "downstream.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // test: dir is a t.TempDir() passed by the parent
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := root.OpenFile("downstream.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}

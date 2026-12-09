@@ -57,6 +57,14 @@ const (
 	authNone       = "none"
 )
 
+// MinRetryWindowFloor is the shortest sender retry window the source accepts
+// whatever minSenderRetryWindow says. The design refuses Slack because its
+// roughly 6 minute window is shorter than a routine destination restart;
+// 15 minutes is more than twice that. Below it a 503 during an ordinary
+// deploy or restart loses events at the sender, which the connector cannot
+// prevent or detect. minSenderRetryWindow may raise the bar, never lower it.
+const MinRetryWindowFloor = 15 * time.Minute
+
 // Options configures a Source. The connector's SDK-facing config (the root
 // package's WebhookConfig) maps onto it field for field; it has no tags so
 // the validation here is the one place the rules live.
@@ -139,6 +147,12 @@ func (c *Options) resolveProfile() (senderProfile, error) {
 			return senderProfile{}, webhookErr(httpcore.CodeConfigInvalid, "sender.deadline",
 				"set sender.deadline to the response time the sender allows (from the sender's documentation)",
 				"a custom sender needs a deadline")
+		}
+		// guard: webhook-min-retry-window-floor tests=^TestSource_RefusesLoweredRetryWindowFloor$ pkgs=./
+		if c.MinSenderRetryWindow < MinRetryWindowFloor {
+			return senderProfile{}, webhookErr(httpcore.CodeConfigInvalid, "minSenderRetryWindow",
+				fmt.Sprintf("use %s or more (the default is 1h); the floor cannot be lowered", MinRetryWindowFloor),
+				"minSenderRetryWindow %s is below the hard floor %s", c.MinSenderRetryWindow, MinRetryWindowFloor)
 		}
 		// guard: webhook-sender-retry-window tests=^TestSource_RefusesShortRetryWindow$ pkgs=./
 		if c.SenderRetryWindow < c.MinSenderRetryWindow {

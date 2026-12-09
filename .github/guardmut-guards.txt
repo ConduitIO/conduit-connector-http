@@ -11,6 +11,7 @@ webhook-dedup-body-match
 webhook-dedup-body-match-acked
 webhook-dedup-insert-at-ack
 webhook-header-auth-first
+webhook-min-retry-window-floor
 webhook-sender-profile
 webhook-sender-profile-slack
 webhook-sender-required
