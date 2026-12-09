@@ -20,6 +20,13 @@ import (
 	"github.com/conduitio-labs/conduit-connector-http/internal/webhook"
 )
 
+// Batch modes, shared by the source and the destination.
+const (
+	batchNone      = "none"
+	batchNDJSON    = "ndjson"
+	batchJSONArray = "json-array"
+)
+
 // Source modes.
 const (
 	modePoll    = "poll"
