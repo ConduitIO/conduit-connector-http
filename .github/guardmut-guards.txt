@@ -1,0 +1,20 @@
+# Every `// guard:` marker in internal/webhook. tools/guardmut (wired in the CI PR of
+# the HTTP series) fails when a name here has no marker (deleted or renamed) and
+# when a marker is missing here. The workflow also fails a PR that removes a line
+# unless its body has `guardmut-removed: <reason>`. Sorted; one name per line.
+webhook-2xx-after-ack
+webhook-ack-timeout-deadline
+webhook-auth-before-parse
+webhook-auth-required
+webhook-capacity-before-body
+webhook-dedup-body-match
+webhook-dedup-body-match-acked
+webhook-dedup-insert-at-ack
+webhook-header-auth-first
+webhook-min-retry-window-floor
+webhook-sender-profile
+webhook-sender-profile-slack
+webhook-sender-required
+webhook-sender-retry-window
+webhook-teardown-abandons-unacked
+webhook-unauthenticated-loopback
