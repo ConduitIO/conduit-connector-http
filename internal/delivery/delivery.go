@@ -70,6 +70,8 @@ const (
 	CodeUnknownOutcome = "http.destination.unknown_outcome"
 	// CodeBatchRecord: a record cannot go into a batch body.
 	CodeBatchRecord = "http.destination.batch_record_unsupported"
+	// CodeConnectorIDMissing: no connector id to namespace the idempotency key.
+	CodeConnectorIDMissing = "http.destination.connector_id_missing"
 )
 
 func errf(code, path, fix, format string, args ...any) *httpcore.Error {
@@ -85,8 +87,6 @@ type Config struct {
 	MaxRetries        int
 	RetryBudget       time.Duration
 	IdempotencyHeader string
-	// KeyFrom is "position" (default) or "key".
-	KeyFrom string
 	// Legacy restores "status below 400 is success, 4xx and 5xx fail untried".
 	Legacy bool
 	Pin    *httpcore.HostPin
@@ -173,18 +173,16 @@ func KeyBytes(key opencdc.Data) []byte {
 	return key.Bytes()
 }
 
-// BatchKey derives the idempotency key of a batch from its records' positions
-// (and the payload of any record that has none).
+// BatchKey derives the idempotency key of a batch from its records' positions,
+// or "" when any record has none.
 func (d *Deliverer) BatchKey(records []opencdc.Record) string {
 	h := sha256.New()
 	for _, rec := range records {
+		if len(rec.Position) == 0 {
+			return ""
+		}
 		fmt.Fprintf(h, "%d:", len(rec.Position))
 		h.Write(rec.Position)
-		if len(rec.Position) == 0 && rec.Payload.After != nil {
-			p := rec.Payload.After.Bytes()
-			fmt.Fprintf(h, "%d:", len(p))
-			h.Write(p)
-		}
 	}
 	return d.cfg.ConnectorID + ":" + hex.EncodeToString(h.Sum(nil))
 }
@@ -192,45 +190,27 @@ func (d *Deliverer) BatchKey(records []opencdc.Record) string {
 // idempotent reports whether a request with an unknown outcome may be sent
 // again: PUT and DELETE by method, POST and PATCH when they carry the
 // idempotency key.
-func (d *Deliverer) idempotent() bool {
+func (d *Deliverer) idempotent(key string) bool {
 	switch d.cfg.Method {
 	case http.MethodPut, http.MethodDelete:
 		return true
 	default:
-		return d.cfg.IdempotencyHeader != ""
+		return d.cfg.IdempotencyHeader != "" && key != ""
 	}
 }
 
-// Key derives the key of one delivery. It does not change between
-// retries of the same record.
+// Key derives the idempotency key of one delivery: the connector id and the
+// hash of the record's position. It is the same on every retry of the record
+// and different for every position, so an A -> B -> A sequence of updates to one
+// record gets three keys and a receiver that honors the key keeps the last.
+// It returns "" for a record without a position, which has no identity of its
+// own to hash: no key is sent for it and an unknown outcome is not retried.
 func (d *Deliverer) Key(rec opencdc.Record) string {
-	h := sha256.New()
-	write := func(b []byte) {
-		fmt.Fprintf(h, "%d:", len(b)) // length prefix: no two field splits collide
-		h.Write(b)
+	if len(rec.Position) == 0 {
+		return ""
 	}
-	k := KeyBytes(rec.Key)
-	switch {
-	case d.cfg.KeyFrom == "key" && len(k) > 0:
-		write([]byte("key"))
-		write([]byte(rec.Operation.String()))
-		write(k)
-		if rec.Payload.After != nil {
-			write(rec.Payload.After.Bytes())
-		}
-	case len(rec.Position) > 0:
-		write(rec.Position)
-	default:
-		// A record without a position would otherwise share one key with every
-		// other such record, and a receiver that honors the key would drop them.
-		write([]byte("content"))
-		write([]byte(rec.Operation.String()))
-		write(k)
-		if rec.Payload.After != nil {
-			write(rec.Payload.After.Bytes())
-		}
-	}
-	return d.cfg.ConnectorID + ":" + hex.EncodeToString(h.Sum(nil))
+	h := sha256.Sum256(rec.Position)
+	return d.cfg.ConnectorID + ":" + hex.EncodeToString(h[:])
 }
 
 // attemptResult is what one request attempt learned.
@@ -264,7 +244,7 @@ func (d *Deliverer) Deliver(ctx context.Context, rawURL string, header http.Head
 			}
 		}
 	}
-	if d.cfg.IdempotencyHeader != "" && (d.cfg.Method == http.MethodPost || d.cfg.Method == http.MethodPatch) {
+	if d.cfg.IdempotencyHeader != "" && key != "" && (d.cfg.Method == http.MethodPost || d.cfg.Method == http.MethodPatch) {
 		header = header.Clone()
 		if header == nil {
 			header = http.Header{}
@@ -278,7 +258,7 @@ func (d *Deliverer) Deliver(ctx context.Context, rawURL string, header http.Head
 		if err := ctx.Err(); err != nil && res.err != nil {
 			return fmt.Errorf("sending request: %w", err)
 		}
-		class, lastErr, fatal := d.outcome(res)
+		class, lastErr, fatal := d.outcome(res, key)
 		if fatal != nil {
 			return fatal
 		}
@@ -308,7 +288,7 @@ func (d *Deliverer) Deliver(ctx context.Context, rawURL string, header http.Head
 
 // outcome turns one attempt into a class and the error to report if retries
 // run out. A non-nil fatal ends the delivery at once.
-func (d *Deliverer) outcome(res attemptResult) (class httpcore.Class, lastErr, fatal error) {
+func (d *Deliverer) outcome(res attemptResult, key string) (class httpcore.Class, lastErr, fatal error) {
 	switch {
 	case res.err != nil && !res.requestSent:
 		// Failed before the request was written (connect, TLS): the receiver
@@ -320,7 +300,7 @@ func (d *Deliverer) outcome(res attemptResult) (class httpcore.Class, lastErr, f
 		// Invariant 3: a retry of a non-idempotent request could apply the
 		// record twice; fail with a coded error instead.
 		// guard: destination-unknown-outcome tests=^TestDestination_UnknownOutcomeIsNotRetriedWithoutKey$ pkgs=./
-		if !d.idempotent() {
+		if !d.idempotent(key) {
 			return 0, nil, errf(CodeUnknownOutcome, "idempotencyKeyEnabled",
 				"leave idempotencyKeyEnabled on so the retry carries the same key, or use PUT",
 				"the request was sent and no answer came (%v); a %s without an idempotency key is not retried because it could apply the record twice",

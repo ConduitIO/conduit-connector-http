@@ -114,17 +114,6 @@ type DestinationConfig struct {
 	// with an unknown outcome is then not retried (see idempotencyHeader).
 	IdempotencyKeyEnabled bool `json:"idempotencyKeyEnabled" default:"true"`
 
-	// IdempotencyKeyFrom chooses what the key is derived from. `position`
-	// (default): `<connector id>:<hex sha256(position)>`, stable across retries
-	// of one delivery and distinct per record position. `key`: derived from
-	// the operation, the record key and the payload, so the same record
-	// delivered again at a new position (an upstream replay) gets the same key
-	// while a new version of the same key gets a different one; a record
-	// without a key falls back to `position`. Using the record key alone would
-	// let a receiver that honors the header drop a later update of the same
-	// key as a duplicate, so it is not offered.
-	IdempotencyKeyFrom string `json:"idempotencyKeyFrom" default:"position" validate:"inclusion=position|key"`
-
 	// AllowHosts narrows where the destination may connect: the url's host
 	// must be in this list. The url template may vary the path and query only,
 	// and the scheme, host and port after evaluation must equal the url's.
@@ -153,16 +142,21 @@ const (
 	HeaderKey = "X-Conduit-Key"
 )
 
+// testConnectorID stands in for the connector id Conduit supplies, in this
+// package's tests only. It is never set in production.
+var testConnectorID string
+
 // Stable error codes of the destination, raised by internal/delivery.
 const (
-	CodeDestRedirect         = delivery.CodeRedirect
-	CodeDestUnexpected2xx    = delivery.CodeUnexpected2xx
-	CodeDestHostChanged      = delivery.CodeHostChanged
-	CodeDestHostTemplated    = delivery.CodeHostTemplated
-	CodeDestRejected         = delivery.CodeRejected
-	CodeDestRetriesExhausted = delivery.CodeRetriesExhausted
-	CodeDestUnknownOutcome   = delivery.CodeUnknownOutcome
-	CodeDestBatchRecord      = delivery.CodeBatchRecord
+	CodeDestRedirect           = delivery.CodeRedirect
+	CodeDestUnexpected2xx      = delivery.CodeUnexpected2xx
+	CodeDestHostChanged        = delivery.CodeHostChanged
+	CodeDestHostTemplated      = delivery.CodeHostTemplated
+	CodeDestRejected           = delivery.CodeRejected
+	CodeDestRetriesExhausted   = delivery.CodeRetriesExhausted
+	CodeDestUnknownOutcome     = delivery.CodeUnknownOutcome
+	CodeDestBatchRecord        = delivery.CodeBatchRecord
+	CodeDestConnectorIDMissing = delivery.CodeConnectorIDMissing
 )
 
 func destErr(code, path, fix, format string, args ...any) *httpcore.Error {
@@ -287,13 +281,21 @@ func (d *Destination) Open(ctx context.Context) error {
 	}
 	connectorID := sdk.ConnectorIDFromContext(ctx)
 	if connectorID == "" {
-		connectorID = "conduit"
+		connectorID = testConnectorID // empty outside tests
+	}
+	if connectorID == "" && idemHeader != "" {
+		// The key is namespaced by the connector id. Without one two connectors
+		// could send the same key for different records, and a receiver that
+		// honors it would drop one: stop, do not invent a namespace.
+		return destErr(delivery.CodeConnectorIDMissing, "idempotencyKeyEnabled",
+			"run the connector through Conduit (it supplies the id), or set idempotencyKeyEnabled to false",
+			"no connector id in the context, so no idempotency key can be namespaced")
 	}
 	d.del = delivery.New(delivery.Config{
 		Method: d.config.Method, Timeout: d.config.RequestTimeout, FollowRedirects: d.config.FollowRedirects,
 		AcceptStatus: d.config.AcceptStatus, MaxRetries: d.config.MaxRetries, RetryBudget: d.config.RetryBudget,
-		IdempotencyHeader: idemHeader, KeyFrom: d.config.IdempotencyKeyFrom,
-		Legacy: d.config.LegacyStatusHandling, Pin: pin, ConnectorID: connectorID,
+		IdempotencyHeader: idemHeader,
+		Legacy:            d.config.LegacyStatusHandling, Pin: pin, ConnectorID: connectorID,
 		Jitter: func() float64 { return 0.5 + rand.Float64()/2 }, //nolint:gosec // backoff jitter, not security
 	})
 	if d.config.LegacyStatusHandling {

@@ -721,19 +721,6 @@ pipelines:
           # Type: bool
           # Required: no
           idempotencyKeyEnabled: "true"
-          # IdempotencyKeyFrom chooses what the key is derived from. `position`
-          # (default): `<connector id>:<hex sha256(position)>`, stable across
-          # retries of one delivery and distinct per record position. `key`:
-          # derived from the operation, the record key and the payload, so the
-          # same record delivered again at a new position (an upstream replay)
-          # gets the same key while a new version of the same key gets a
-          # different one; a record without a key falls back to `position`.
-          # Using the record key alone would let a receiver that honors the
-          # header drop a later update of the same key as a duplicate, so it is
-          # not offered.
-          # Type: string
-          # Required: no
-          idempotencyKeyFrom: "position"
           # LegacyStatusHandling restores the previous status handling for two
           # minor releases: any status below 400 is success (including 202 and,
           # with redirects followed within the configured host, 3xx), any 4xx or

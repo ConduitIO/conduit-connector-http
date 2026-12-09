@@ -297,7 +297,7 @@ func TestDestination_IdempotencyKeyHeader(t *testing.T) {
 		}
 	}
 	// POST: two records, two distinct keys of the form <connector>:<64 hex>.
-	if keys[0] == keys[1] || !strings.HasPrefix(keys[0], "conduit:") || len(keys[0]) != len("conduit:")+64 {
+	if keys[0] == keys[1] || !strings.HasPrefix(keys[0], testConnectorID+":") || len(keys[0]) != len(testConnectorID+":")+64 {
 		t.Fatalf("keys %q %q", keys[0], keys[1])
 	}
 }
@@ -376,4 +376,28 @@ func TestDestination_LegacyStatusHandling(t *testing.T) {
 		t.Fatalf("legacy 503 must fail untried: %v %d", err, n503.Load())
 	}
 	_ = n
+}
+
+// No connector id, no namespace for the key: Open refuses instead of inventing
+// one. Turning the key off is the explicit alternative.
+func TestDestination_RefusesToOpenWithoutAConnectorID(t *testing.T) {
+	saved := testConnectorID
+	testConnectorID = ""
+	defer func() { testConnectorID = saved }()
+	all := map[string]string{"url": "http://localhost:1/x", "validateConnection": "false"}
+	d := &Destination{}
+	if err := sdk.Util.ParseConfig(context.Background(), all, d.Config(), Connector.NewSpecification().DestinationParams); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Open(context.Background()); destCode(err) != CodeDestConnectorIDMissing {
+		t.Fatalf("got %v", err)
+	}
+	all["idempotencyKeyEnabled"] = "false"
+	d2 := &Destination{}
+	if err := sdk.Util.ParseConfig(context.Background(), all, d2.Config(), Connector.NewSpecification().DestinationParams); err != nil {
+		t.Fatal(err)
+	}
+	if err := d2.Open(context.Background()); err != nil {
+		t.Fatalf("with the key off no connector id is needed: %v", err)
+	}
 }

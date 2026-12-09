@@ -398,8 +398,7 @@ func TestDeliver_ContextCancelStopsRetries(t *testing.T) {
 }
 
 func TestKey(t *testing.T) {
-	d := delivery.New(delivery.Config{ConnectorID: "p:c", KeyFrom: "position"})
-	dk := delivery.New(delivery.Config{ConnectorID: "p:c", KeyFrom: "key"})
+	d := delivery.New(delivery.Config{ConnectorID: "p:c"})
 	rec := func(pos, key, after string) opencdc.Record {
 		r := opencdc.Record{Position: opencdc.Position(pos), Operation: opencdc.OperationUpdate,
 			Payload: opencdc.Change{After: opencdc.RawData(after)}}
@@ -412,22 +411,43 @@ func TestKey(t *testing.T) {
 	if a != a2 || a == b || a[:4] != "p:c:" || len(a) != len("p:c:")+64 {
 		t.Fatalf("position keys: %s %s %s", a, a2, b)
 	}
-	// key mode: a replay at a new position collapses, a new version does not.
-	k1, k2, k3 := dk.Key(rec("pos-1", "k", "v1")), dk.Key(rec("pos-9", "k", "v1")), dk.Key(rec("pos-1", "k", "v2"))
-	if k1 != k2 || k1 == k3 {
-		t.Fatalf("key-mode keys: %s %s %s", k1, k2, k3)
+	// An A -> B -> A sequence of updates to one record is three deliveries
+	// with three keys: a receiver that honors the key keeps the last one.
+	k1, k2, k3 := d.Key(rec("pos-1", "k", "A")), d.Key(rec("pos-2", "k", "B")), d.Key(rec("pos-3", "k", "A"))
+	if k1 == k2 || k2 == k3 || k1 == k3 {
+		t.Fatalf("revert sequence reuses a key: %s %s %s", k1, k2, k3)
 	}
-	// A keyless record falls back to the position.
-	if dk.Key(rec("pos-1", "", "v")) != d.Key(rec("pos-1", "", "v")) {
-		t.Fatal("keyless record in key mode must use the position")
+	// A record with no position has no identity to hash: no key at all.
+	if d.Key(rec("", "k", "x")) != "" {
+		t.Fatal("a record without a position must get no key")
 	}
-	// No position and no key: the payload decides, so distinct records never share a key.
-	x1, x2, y1 := d.Key(rec("", "", "x")), d.Key(rec("", "", "x")), d.Key(rec("", "", "y"))
-	if x1 == y1 || x1 != x2 {
-		t.Fatal("content fallback")
+	if d.BatchKey([]opencdc.Record{rec("p1", "", "a"), rec("", "", "b")}) != "" {
+		t.Fatal("a batch with a position-less record must get no key")
 	}
-	// Length prefixes: field boundaries cannot be shifted to collide.
-	if dk.Key(rec("", "ab", "c")) == dk.Key(rec("", "a", "bc")) {
-		t.Fatal("key/payload boundary collision")
+	b1 := d.BatchKey([]opencdc.Record{rec("p1", "", "a"), rec("p2", "", "b")})
+	b2 := d.BatchKey([]opencdc.Record{rec("p1", "", "a"), rec("p2", "", "b")})
+	b3 := d.BatchKey([]opencdc.Record{rec("p2", "", "a"), rec("p1", "", "b")})
+	if b1 == "" || b1 != b2 || b1 == b3 {
+		t.Fatalf("batch keys: %s %s %s", b1, b2, b3)
+	}
+}
+
+// Without a key (a record with no position) a POST with an unknown outcome is
+// not retried, even though the idempotency header is enabled.
+func TestDeliver_NoKeyMeansNoUnknownOutcomeRetry(t *testing.T) {
+	hang := make(chan struct{})
+	sc := &script{handler: func(_ int, _ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-hang:
+		case <-r.Context().Done():
+		}
+	}}
+	srv := httptest.NewServer(sc)
+	defer srv.Close()
+	defer close(hang)
+	d, _ := newDeliverer(t, srv, func(c *delivery.Config) { c.Timeout = 150 * time.Millisecond })
+	err := d.Deliver(context.Background(), srv.URL, http.Header{}, []byte("p"), "")
+	if codeOf(err) != delivery.CodeUnknownOutcome || sc.count() != 1 || sc.keys[0] != "" {
+		t.Fatalf("err %v requests %d keys %q", err, sc.count(), sc.keys)
 	}
 }
