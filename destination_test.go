@@ -39,6 +39,7 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	testConnectorID = "test-pipeline:test-destination"
 	runServer()
 	os.Exit(m.Run())
 }

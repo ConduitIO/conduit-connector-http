@@ -668,11 +668,75 @@ pipelines:
           # Type: string
           # Required: yes
           url: ""
+          # AcceptStatus lists extra 2xx statuses that count as delivered, for
+          # receivers that answer 202 after durably queueing. Only 200, 201 and
+          # 204 are delivered by default: any other 2xx fails with
+          # `http.destination.unexpected_2xx`, because "accepted" is not proof
+          # the receiver kept the record.
+          # Type: string
+          # Required: no
+          acceptStatus: ""
+          # AllowHosts narrows where the destination may connect: the url's host
+          # must be in this list. The url template may vary the path and query
+          # only, and the scheme, host and port after evaluation must equal the
+          # url's.
+          # Type: string
+          # Required: no
+          allowHosts: ""
+          # BatchMode sends one request per Conduit batch instead of one per
+          # record: `ndjson` (one payload.after per line) or `json-array`. The
+          # receiver gives no per-record result, so a failed request fails the
+          # whole batch and the SDK retries or fails it as a unit. The url
+          # cannot be a template in this mode and records without payload.after
+          # (deletes) are refused.
+          # Type: string
+          # Required: no
+          batchMode: "none"
+          # FollowRedirects follows redirects (up to 10) that stay on the
+          # configured scheme, host and port. Off by default: a redirect to a
+          # POST is not proof the receiver kept the record, so a 3xx fails with
+          # `http.destination.redirect`.
+          # Type: bool
+          # Required: no
+          followRedirects: "false"
           # Http headers to use in the request, comma separated list of :
           # separated pairs
           # Type: string
           # Required: no
           headers: ""
+          # IdempotencyHeader names the header that carries the idempotency key
+          # on POST and PATCH requests. The key is the same on every retry of
+          # one delivery. It only helps if the receiver honors it: the
+          # destination never claims exactly-once. With idempotencyKeyEnabled
+          # off no key is sent, and a POST or PATCH that ends with an unknown
+          # outcome (the request was sent, no answer came) is not retried,
+          # because a retry could apply the record twice.
+          # Type: string
+          # Required: no
+          idempotencyHeader: "Idempotency-Key"
+          # IdempotencyKeyEnabled turns the idempotency key on (default). Turn
+          # it off for a receiver that rejects unknown headers; a POST or PATCH
+          # that ends with an unknown outcome is then not retried (see
+          # idempotencyHeader).
+          # Type: bool
+          # Required: no
+          idempotencyKeyEnabled: "true"
+          # LegacyStatusHandling restores the previous status handling for two
+          # minor releases: any status below 400 is success (including 202 and,
+          # with redirects followed within the configured host, 3xx), any 4xx or
+          # 5xx fails without retry. Timeouts, host pinning and the idempotency
+          # key stay on.
+          # Deprecated: it will be removed; set acceptStatus instead.
+          # Type: bool
+          # Required: no
+          legacyStatusHandling: "false"
+          # MaxRetries is how many times a request is retried after a transient
+          # failure (408, 425, 429, 500, 502, 503, 504, or a transport error),
+          # with exponential backoff, honoring Retry-After. Zero disables
+          # retries.
+          # Type: int
+          # Required: no
+          maxRetries: "5"
           # HTTP method to use in the request
           # Type: string
           # Required: no
@@ -697,6 +761,19 @@ pipelines:
           # Type: bool
           # Required: no
           recordHeaders: "true"
+          # RequestTimeout bounds one request end to end (connect, send,
+          # response headers and body). A receiver that accepts the connection
+          # and never answers fails the write after this long instead of
+          # stalling the pipeline.
+          # Type: duration
+          # Required: no
+          requestTimeout: "30s"
+          # RetryBudget bounds the whole delivery of one request, waits
+          # included. A Retry-After that does not fit in what is left ends the
+          # retries and fails the write, so the pipeline's error policy applies.
+          # Type: duration
+          # Required: no
+          retryBudget: "60s"
           # ValidateConnection sends a HEAD request when opening the connector
           # to check if the connection works.
           # Type: bool

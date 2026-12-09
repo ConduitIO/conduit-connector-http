@@ -1,7 +1,13 @@
-# Every `// guard:` marker in internal/webhook. tools/guardmut (wired in the CI PR of
-# the HTTP series) fails when a name here has no marker (deleted or renamed) and
-# when a marker is missing here. The workflow also fails a PR that removes a line
-# unless its body has `guardmut-removed: <reason>`. Sorted; one name per line.
+# Every `// guard:` marker in internal/webhook and internal/delivery. tools/guardmut
+# (wired in the CI PR of the HTTP series) fails when a name here has no marker
+# (deleted or renamed) and when a marker is missing here. The workflow also fails
+# a PR that removes a line unless its body has `guardmut-removed: <reason>`.
+# Sorted; one name per line.
+destination-host-pin
+destination-permanent-not-retried
+destination-redirect-not-success
+destination-unexpected-2xx
+destination-unknown-outcome
 webhook-2xx-after-ack
 webhook-ack-timeout-deadline
 webhook-auth-before-parse
