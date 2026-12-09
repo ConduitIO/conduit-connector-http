@@ -109,10 +109,12 @@ type WebhookConfig struct {
 	// SenderDeadline is how long the `custom` sender waits for a response.
 	SenderDeadline time.Duration `json:"sender.deadline"`
 	// SenderRetryWindow is how long the `custom` sender keeps retrying a
-	// request that got no 2xx. It must be at least minSenderRetryWindow.
+	// request that got no 2xx. It must be positive and at least
+	// minSenderRetryWindow (which is at least 15 minutes).
 	SenderRetryWindow time.Duration `json:"sender.retryWindow"`
 	// MinSenderRetryWindow is the shortest retry window the source accepts for
-	// a `custom` sender.
+	// a `custom` sender. It cannot be set below 15 minutes: below that a 503
+	// during a routine restart loses events at the sender.
 	MinSenderRetryWindow time.Duration `json:"minSenderRetryWindow" default:"1h"`
 
 	// AckTimeout is how long a request waits for its record to be

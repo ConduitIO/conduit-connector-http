@@ -167,7 +167,8 @@ pipelines:
           # Required: no
           method: "GET"
           # MinSenderRetryWindow is the shortest retry window the source accepts
-          # for a `custom` sender.
+          # for a `custom` sender. It cannot be set below 15 minutes: below that
+          # a 503 during a routine restart loses events at the sender.
           # Type: duration
           # Required: no
           minSenderRetryWindow: "1h"
@@ -222,7 +223,8 @@ pipelines:
           # Required: no
           sender.profile: ""
           # SenderRetryWindow is how long the `custom` sender keeps retrying a
-          # request that got no 2xx. It must be at least minSenderRetryWindow.
+          # request that got no 2xx. It must be positive and at least
+          # minSenderRetryWindow (which is at least 15 minutes).
           # Type: duration
           # Required: no
           sender.retryWindow: "0s"
@@ -487,7 +489,8 @@ pipelines:
           # Required: no
           method: "GET"
           # MinSenderRetryWindow is the shortest retry window the source accepts
-          # for a `custom` sender.
+          # for a `custom` sender. It cannot be set below 15 minutes: below that
+          # a 503 during a routine restart loses events at the sender.
           # Type: duration
           # Required: no
           minSenderRetryWindow: "1h"
@@ -542,7 +545,8 @@ pipelines:
           # Required: no
           sender.profile: ""
           # SenderRetryWindow is how long the `custom` sender keeps retrying a
-          # request that got no 2xx. It must be at least minSenderRetryWindow.
+          # request that got no 2xx. It must be positive and at least
+          # minSenderRetryWindow (which is at least 15 minutes).
           # Type: duration
           # Required: no
           sender.retryWindow: "0s"
