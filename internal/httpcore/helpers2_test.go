@@ -16,8 +16,10 @@ package httpcore_test
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 )
 
 type netDialer struct{}
@@ -42,4 +44,8 @@ func httpGet(url string) (*http.Response, error) {
 		return nil, err
 	}
 	return http.DefaultClient.Do(req)
+}
+
+func newTestRequest(method, target string, body io.Reader) *http.Request {
+	return httptest.NewRequestWithContext(context.Background(), method, target, body)
 }

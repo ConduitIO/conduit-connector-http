@@ -26,7 +26,6 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -36,7 +35,7 @@ import (
 )
 
 func req(authz string) *http.Request {
-	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	r := newTestRequest(http.MethodPost, "/", nil)
 	if authz != "" {
 		r.Header.Set("Authorization", authz)
 	}

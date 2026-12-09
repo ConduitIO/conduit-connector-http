@@ -151,7 +151,7 @@ func TestReadBody(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+			r := newTestRequest(http.MethodPost, "/", strings.NewReader(tc.body))
 			b, err := httpcore.ReadBody(w, r, tc.max)
 			if tc.want == 0 {
 				if err != nil || string(b) != tc.body {
@@ -166,7 +166,7 @@ func TestReadBody(t *testing.T) {
 		})
 	}
 	t.Run("client went away mid-body", func(t *testing.T) {
-		r := httptest.NewRequest(http.MethodPost, "/", io.MultiReader(strings.NewReader("ab"), errReader{io.ErrUnexpectedEOF}))
+		r := newTestRequest(http.MethodPost, "/", io.MultiReader(strings.NewReader("ab"), errReader{io.ErrUnexpectedEOF}))
 		_, err := httpcore.ReadBody(httptest.NewRecorder(), r, 100)
 		var be *httpcore.BodyError
 		if !errors.As(err, &be) || be.Status != http.StatusBadRequest {
@@ -174,7 +174,7 @@ func TestReadBody(t *testing.T) {
 		}
 	})
 	t.Run("read deadline is 408", func(t *testing.T) {
-		r := httptest.NewRequest(http.MethodPost, "/", errReader{timeoutError{}})
+		r := newTestRequest(http.MethodPost, "/", errReader{timeoutError{}})
 		_, err := httpcore.ReadBody(httptest.NewRecorder(), r, 100)
 		var be *httpcore.BodyError
 		if !errors.As(err, &be) || be.Status != http.StatusRequestTimeout {
@@ -184,7 +184,7 @@ func TestReadBody(t *testing.T) {
 }
 
 func TestDeclaredTooLarge(t *testing.T) {
-	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("abcdef"))
+	r := newTestRequest(http.MethodPost, "/", strings.NewReader("abcdef"))
 	if !httpcore.DeclaredTooLarge(r, 5) || httpcore.DeclaredTooLarge(r, 6) {
 		t.Fatal("DeclaredTooLarge")
 	}
@@ -207,7 +207,7 @@ func TestIsLoopbackAddr(t *testing.T) {
 
 func TestIPLimiter(t *testing.T) {
 	var nilLimiter *httpcore.IPLimiter
-	if !nilLimiter.Allow(httptest.NewRequest("POST", "/", nil)) {
+	if !nilLimiter.Allow(newTestRequest("POST", "/", nil)) {
 		t.Fatal("nil limiter must allow")
 	}
 	if httpcore.NewIPLimiter(0, 1, 10) != nil {
@@ -215,7 +215,7 @@ func TestIPLimiter(t *testing.T) {
 	}
 	l := httpcore.NewIPLimiter(0.001, 2, 2)
 	from := func(addr string) *http.Request {
-		r := httptest.NewRequest("POST", "/", nil)
+		r := newTestRequest("POST", "/", nil)
 		r.RemoteAddr = addr
 		return r
 	}
