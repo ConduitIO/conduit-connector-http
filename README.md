@@ -28,19 +28,159 @@ pipelines:
       - id: example
         plugin: "http"
         settings:
-          # Http url to send requests to
+          # AckTimeout is how long a request waits for its record to be
+          # acknowledged before the source answers 503 (the record stays in
+          # flight and may still be acknowledged; the sender's retry is then a
+          # duplicate that the idempotency key can detect). Zero takes the
+          # sender profile's default. It must be below the sender's response
+          # deadline.
+          # Type: duration
+          # Required: no
+          ackTimeout: "0s"
+          # AllowUnauthenticated is the explicit opt-in for `auth.mode: none`.
+          # Type: bool
+          # Required: no
+          allowUnauthenticated: "false"
+          # AuthBasicPassword is the accepted basic auth password.
           # Type: string
-          # Required: yes
-          url: ""
+          # Required: no
+          auth.basic.password: ""
+          # AuthBasicUsername is the accepted basic auth username.
+          # Type: string
+          # Required: no
+          auth.basic.username: ""
+          # AuthBearerTokens are the accepted bearer tokens (several allow
+          # rotation; spaces around each are trimmed).
+          # Type: string
+          # Required: no
+          auth.bearer.tokens: ""
+          # AuthHMACEncoding is the `generic-sha256` signature encoding: `hex`
+          # or `base64`.
+          # Type: string
+          # Required: no
+          auth.hmac.encoding: "hex"
+          # AuthHMACHeader is the signature header of `generic-sha256`.
+          # Type: string
+          # Required: no
+          auth.hmac.header: ""
+          # AuthHMACPrefix is stripped from the `generic-sha256` header value.
+          # Type: string
+          # Required: no
+          auth.hmac.prefix: ""
+          # AuthHMACScheme is the signature scheme: `github`, `stripe`, `slack`,
+          # `standard` (Standard Webhooks) or `generic-sha256`.
+          # Type: string
+          # Required: no
+          auth.hmac.scheme: ""
+          # AuthHMACSecrets are the accepted signing secrets (several allow
+          # rotation; spaces around each are trimmed).
+          # Type: string
+          # Required: no
+          auth.hmac.secrets: ""
+          # AuthHMACTimestampHeader makes `generic-sha256` sign
+          # `<timestamp>.<body>` and enforce the tolerance.
+          # Type: string
+          # Required: no
+          auth.hmac.timestampHeader: ""
+          # AuthHMACTolerance is how far a signed timestamp may be from now, in
+          # either direction, for schemes that carry one. Zero or negative is
+          # refused.
+          # Type: duration
+          # Required: no
+          auth.hmac.tolerance: "5m"
+          # AuthMode authenticates every request: `bearer`, `basic`, `hmac` or
+          # `mtls`. A webhook source with no auth mode refuses to open. `none`
+          # is refused unless allowUnauthenticated is true and the listener is
+          # on loopback.
+          # Type: string
+          # Required: no
+          auth.mode: ""
+          # BatchMode lets one request carry many records: `ndjson` or
+          # `json-array`. The request is answered 2xx only when all of its
+          # records are acknowledged. `none` (default) makes the body one
+          # record.
+          # Type: string
+          # Required: no
+          batchMode: "none"
+          # DedupMaxKeys bounds that memory.
+          # Type: int
+          # Required: no
+          dedupMaxKeys: "100000"
+          # DedupWindow is how long the source remembers an acknowledged
+          # idempotency key (in memory only; lost on restart). Zero turns the
+          # replay cache off; in-flight coalescing and the 409 on a key reused
+          # with another body while the first request is in flight still apply.
+          # Type: duration
+          # Required: no
+          dedupWindow: "10m"
           # Http headers to use in the request, comma separated list of :
           # separated pairs
           # Type: string
           # Required: no
           headers: ""
+          # IdempotencyHeader names the request header that carries the sender's
+          # idempotency key. The Standard Webhooks `webhook-id` header is also
+          # used when this one is absent.
+          # Type: string
+          # Required: no
+          idempotencyHeader: "Idempotency-Key"
+          # ListenAddr is the address the webhook listener binds to.
+          # Type: string
+          # Required: no
+          listen.addr: ":8080"
+          # ListenMethod is the request method accepted; any other method is
+          # 405.
+          # Type: string
+          # Required: no
+          listen.method: "POST"
+          # ListenPath is the one path the listener serves; any other path is
+          # 404.
+          # Type: string
+          # Required: no
+          listen.path: "/"
+          # MaxBodyBytes is the largest accepted request body.
+          # Type: int
+          # Required: no
+          maxBodyBytes: "1048576"
+          # MaxPending is the most records that may be in flight (received, not
+          # yet acknowledged). At the limit new requests get 429 with
+          # Retry-After.
+          # Type: int
+          # Required: no
+          maxPending: "1024"
+          # MaxPendingBytes is the most request body bytes that may be in
+          # flight.
+          # Type: int
+          # Required: no
+          maxPendingBytes: "67108864"
+          # MaxRequestsPerSecondPerIP limits each peer address; 0 disables it.
+          # Type: float
+          # Required: no
+          maxRequestsPerSecondPerIP: "0.0"
+          # MetadataHeaders lists request headers copied into record metadata as
+          # `http.header.<lowercase name>` (for example an event type header).
+          # Type: string
+          # Required: no
+          metadataHeaders: ""
           # HTTP method to use in the request
           # Type: string
           # Required: no
           method: "GET"
+          # MinSenderRetryWindow is the shortest retry window the source accepts
+          # for a `custom` sender.
+          # Type: duration
+          # Required: no
+          minSenderRetryWindow: "1h"
+          # Mode selects what the source does. `poll` (default) is the original
+          # polling source, frozen: it takes the parameters url, method,
+          # pollingPeriod and the script.* parameters. `webhook` runs an HTTP
+          # listener and answers each request with a 2xx only after the record
+          # it carries has been durably handled downstream (acknowledged by the
+          # destination). In `webhook` mode the url, method, pollingPeriod and
+          # script.* parameters are not used.
+          # Type: string
+          # Required: no
+          mode: "poll"
           # parameters to use in the request, use params.* as the config key and
           # specify its value, ex: set "params.id" as "1".
           # Type: string
@@ -68,6 +208,51 @@ pipelines:
           # Type: string
           # Required: no
           script.parseResponse: ""
+          # SenderDeadline is how long the `custom` sender waits for a response.
+          # Type: duration
+          # Required: no
+          sender.deadline: "0s"
+          # SenderProfile declares which kind of sender calls this endpoint. The
+          # response is the acknowledgement, so the sender must retry a request
+          # that got no 2xx. Profiles: `stripe`, `standard` (Standard Webhooks)
+          # and `custom` are admitted. `github` (never retries) and `slack`
+          # (retries for about 6 minutes) are refused when the source opens.
+          # Required.
+          # Type: string
+          # Required: no
+          sender.profile: ""
+          # SenderRetryWindow is how long the `custom` sender keeps retrying a
+          # request that got no 2xx. It must be at least minSenderRetryWindow.
+          # Type: duration
+          # Required: no
+          sender.retryWindow: "0s"
+          # ShutdownGrace is how long requests in flight may keep waiting for
+          # their acknowledgement after the pipeline is asked to stop.
+          # Type: duration
+          # Required: no
+          shutdownGrace: "10s"
+          # SuccessStatus is the 2xx status written after the acknowledgement.
+          # 202 is refused: the source never answers "accepted".
+          # Type: int
+          # Required: no
+          successStatus: "200"
+          # TLSCertFile and TLSKeyFile enable TLS on the listener.
+          # Type: string
+          # Required: no
+          tls.certFile: ""
+          # TLSClientCAFile is the CA that client certificates must chain to;
+          # needed for `auth.mode: mtls`.
+          # Type: string
+          # Required: no
+          tls.clientCAFile: ""
+          # TLSKeyFile is the private key for tls.certFile.
+          # Type: string
+          # Required: no
+          tls.keyFile: ""
+          # Http url to send requests to. Required in `mode: poll`.
+          # Type: string
+          # Required: no
+          url: ""
           # ValidateConnection sends a HEAD request when opening the connector
           # to check if the connection works.
           # Type: bool
@@ -163,19 +348,159 @@ pipelines:
       - id: example
         plugin: "http"
         settings:
-          # Http url to send requests to
+          # AckTimeout is how long a request waits for its record to be
+          # acknowledged before the source answers 503 (the record stays in
+          # flight and may still be acknowledged; the sender's retry is then a
+          # duplicate that the idempotency key can detect). Zero takes the
+          # sender profile's default. It must be below the sender's response
+          # deadline.
+          # Type: duration
+          # Required: no
+          ackTimeout: "0s"
+          # AllowUnauthenticated is the explicit opt-in for `auth.mode: none`.
+          # Type: bool
+          # Required: no
+          allowUnauthenticated: "false"
+          # AuthBasicPassword is the accepted basic auth password.
           # Type: string
-          # Required: yes
-          url: ""
+          # Required: no
+          auth.basic.password: ""
+          # AuthBasicUsername is the accepted basic auth username.
+          # Type: string
+          # Required: no
+          auth.basic.username: ""
+          # AuthBearerTokens are the accepted bearer tokens (several allow
+          # rotation; spaces around each are trimmed).
+          # Type: string
+          # Required: no
+          auth.bearer.tokens: ""
+          # AuthHMACEncoding is the `generic-sha256` signature encoding: `hex`
+          # or `base64`.
+          # Type: string
+          # Required: no
+          auth.hmac.encoding: "hex"
+          # AuthHMACHeader is the signature header of `generic-sha256`.
+          # Type: string
+          # Required: no
+          auth.hmac.header: ""
+          # AuthHMACPrefix is stripped from the `generic-sha256` header value.
+          # Type: string
+          # Required: no
+          auth.hmac.prefix: ""
+          # AuthHMACScheme is the signature scheme: `github`, `stripe`, `slack`,
+          # `standard` (Standard Webhooks) or `generic-sha256`.
+          # Type: string
+          # Required: no
+          auth.hmac.scheme: ""
+          # AuthHMACSecrets are the accepted signing secrets (several allow
+          # rotation; spaces around each are trimmed).
+          # Type: string
+          # Required: no
+          auth.hmac.secrets: ""
+          # AuthHMACTimestampHeader makes `generic-sha256` sign
+          # `<timestamp>.<body>` and enforce the tolerance.
+          # Type: string
+          # Required: no
+          auth.hmac.timestampHeader: ""
+          # AuthHMACTolerance is how far a signed timestamp may be from now, in
+          # either direction, for schemes that carry one. Zero or negative is
+          # refused.
+          # Type: duration
+          # Required: no
+          auth.hmac.tolerance: "5m"
+          # AuthMode authenticates every request: `bearer`, `basic`, `hmac` or
+          # `mtls`. A webhook source with no auth mode refuses to open. `none`
+          # is refused unless allowUnauthenticated is true and the listener is
+          # on loopback.
+          # Type: string
+          # Required: no
+          auth.mode: ""
+          # BatchMode lets one request carry many records: `ndjson` or
+          # `json-array`. The request is answered 2xx only when all of its
+          # records are acknowledged. `none` (default) makes the body one
+          # record.
+          # Type: string
+          # Required: no
+          batchMode: "none"
+          # DedupMaxKeys bounds that memory.
+          # Type: int
+          # Required: no
+          dedupMaxKeys: "100000"
+          # DedupWindow is how long the source remembers an acknowledged
+          # idempotency key (in memory only; lost on restart). Zero turns the
+          # replay cache off; in-flight coalescing and the 409 on a key reused
+          # with another body while the first request is in flight still apply.
+          # Type: duration
+          # Required: no
+          dedupWindow: "10m"
           # Http headers to use in the request, comma separated list of :
           # separated pairs
           # Type: string
           # Required: no
           headers: ""
+          # IdempotencyHeader names the request header that carries the sender's
+          # idempotency key. The Standard Webhooks `webhook-id` header is also
+          # used when this one is absent.
+          # Type: string
+          # Required: no
+          idempotencyHeader: "Idempotency-Key"
+          # ListenAddr is the address the webhook listener binds to.
+          # Type: string
+          # Required: no
+          listen.addr: ":8080"
+          # ListenMethod is the request method accepted; any other method is
+          # 405.
+          # Type: string
+          # Required: no
+          listen.method: "POST"
+          # ListenPath is the one path the listener serves; any other path is
+          # 404.
+          # Type: string
+          # Required: no
+          listen.path: "/"
+          # MaxBodyBytes is the largest accepted request body.
+          # Type: int
+          # Required: no
+          maxBodyBytes: "1048576"
+          # MaxPending is the most records that may be in flight (received, not
+          # yet acknowledged). At the limit new requests get 429 with
+          # Retry-After.
+          # Type: int
+          # Required: no
+          maxPending: "1024"
+          # MaxPendingBytes is the most request body bytes that may be in
+          # flight.
+          # Type: int
+          # Required: no
+          maxPendingBytes: "67108864"
+          # MaxRequestsPerSecondPerIP limits each peer address; 0 disables it.
+          # Type: float
+          # Required: no
+          maxRequestsPerSecondPerIP: "0.0"
+          # MetadataHeaders lists request headers copied into record metadata as
+          # `http.header.<lowercase name>` (for example an event type header).
+          # Type: string
+          # Required: no
+          metadataHeaders: ""
           # HTTP method to use in the request
           # Type: string
           # Required: no
           method: "GET"
+          # MinSenderRetryWindow is the shortest retry window the source accepts
+          # for a `custom` sender.
+          # Type: duration
+          # Required: no
+          minSenderRetryWindow: "1h"
+          # Mode selects what the source does. `poll` (default) is the original
+          # polling source, frozen: it takes the parameters url, method,
+          # pollingPeriod and the script.* parameters. `webhook` runs an HTTP
+          # listener and answers each request with a 2xx only after the record
+          # it carries has been durably handled downstream (acknowledged by the
+          # destination). In `webhook` mode the url, method, pollingPeriod and
+          # script.* parameters are not used.
+          # Type: string
+          # Required: no
+          mode: "poll"
           # parameters to use in the request, use params.* as the config key and
           # specify its value, ex: set "params.id" as "1".
           # Type: string
@@ -203,6 +528,51 @@ pipelines:
           # Type: string
           # Required: no
           script.parseResponse: ""
+          # SenderDeadline is how long the `custom` sender waits for a response.
+          # Type: duration
+          # Required: no
+          sender.deadline: "0s"
+          # SenderProfile declares which kind of sender calls this endpoint. The
+          # response is the acknowledgement, so the sender must retry a request
+          # that got no 2xx. Profiles: `stripe`, `standard` (Standard Webhooks)
+          # and `custom` are admitted. `github` (never retries) and `slack`
+          # (retries for about 6 minutes) are refused when the source opens.
+          # Required.
+          # Type: string
+          # Required: no
+          sender.profile: ""
+          # SenderRetryWindow is how long the `custom` sender keeps retrying a
+          # request that got no 2xx. It must be at least minSenderRetryWindow.
+          # Type: duration
+          # Required: no
+          sender.retryWindow: "0s"
+          # ShutdownGrace is how long requests in flight may keep waiting for
+          # their acknowledgement after the pipeline is asked to stop.
+          # Type: duration
+          # Required: no
+          shutdownGrace: "10s"
+          # SuccessStatus is the 2xx status written after the acknowledgement.
+          # 202 is refused: the source never answers "accepted".
+          # Type: int
+          # Required: no
+          successStatus: "200"
+          # TLSCertFile and TLSKeyFile enable TLS on the listener.
+          # Type: string
+          # Required: no
+          tls.certFile: ""
+          # TLSClientCAFile is the CA that client certificates must chain to;
+          # needed for `auth.mode: mtls`.
+          # Type: string
+          # Required: no
+          tls.clientCAFile: ""
+          # TLSKeyFile is the private key for tls.certFile.
+          # Type: string
+          # Required: no
+          tls.keyFile: ""
+          # Http url to send requests to. Required in `mode: poll`.
+          # Type: string
+          # Required: no
+          url: ""
           # ValidateConnection sends a HEAD request when opening the connector
           # to check if the connection works.
           # Type: bool

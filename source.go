@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conduitio-labs/conduit-connector-http/internal/webhook"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"golang.org/x/time/rate"
@@ -50,6 +51,10 @@ type Source struct {
 	config SourceConfig
 	header http.Header
 
+	// webhook is set when config.Mode is "webhook"; the polling fields below
+	// are then unused. The polling code path is unchanged.
+	webhook *webhook.Source
+
 	client  *http.Client
 	limiter *rate.Limiter
 
@@ -69,9 +74,10 @@ type SourceConfig struct {
 	sdk.DefaultSourceMiddleware
 
 	Config
+	WebhookConfig
 
-	// Http url to send requests to
-	URL string `json:"url" validate:"required"`
+	// Http url to send requests to. Required in `mode: poll`.
+	URL string `json:"url"`
 
 	// how often the connector will get data from the url
 	PollingPeriod time.Duration `json:"pollingPeriod" default:"5m"`
@@ -106,6 +112,18 @@ func (c *SourceConfig) Validate(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 
+	if c.Mode == modeWebhook {
+		// The webhook source takes none of the polling parameters.
+		opts := c.options()
+		if err := opts.Validate(); err != nil {
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
+	}
+	if c.URL == "" {
+		errs = append(errs, errors.New("config value \"url\" is required in mode poll"))
+	}
+
 	// Custom validations
 	_, err := c.addParamsToURL(c.URL)
 	if err != nil {
@@ -121,6 +139,20 @@ func (c *SourceConfig) Validate(ctx context.Context) error {
 }
 
 func (s *Source) Open(ctx context.Context, pos opencdc.Position) error {
+	if s.config.Mode == modeWebhook {
+		// Open re-checks what Validate checked, so a source can never open
+		// with a sender or auth configuration that was not verified.
+		w, err := webhook.New(s.config.options())
+		if err != nil {
+			return err
+		}
+		if err := w.Open(ctx); err != nil {
+			return err
+		}
+		s.webhook = w
+		return nil
+	}
+
 	var err error
 
 	// These were already validated
@@ -182,6 +214,9 @@ func (s *Source) testConnection(ctx context.Context) error {
 }
 
 func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
+	if s.webhook != nil {
+		return s.webhook.Read(ctx)
+	}
 	rec, err := s.getRecord(ctx)
 	if err != nil {
 		return opencdc.Record{}, fmt.Errorf("error getting data: %w", err)
@@ -216,11 +251,17 @@ func (s *Source) getRecord(ctx context.Context) (opencdc.Record, error) {
 }
 
 func (s *Source) Ack(ctx context.Context, position opencdc.Position) error {
+	if s.webhook != nil {
+		return s.webhook.Ack(ctx, position)
+	}
 	sdk.Logger(ctx).Debug().Str("position", string(position)).Msg("got ack")
 	return nil
 }
 
-func (s *Source) Teardown(context.Context) error {
+func (s *Source) Teardown(ctx context.Context) error {
+	if s.webhook != nil {
+		return s.webhook.Teardown(ctx)
+	}
 	if s.client != nil {
 		s.client.CloseIdleConnections()
 	}

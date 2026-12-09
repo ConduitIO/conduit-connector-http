@@ -1,0 +1,35 @@
+# 2026/12/08 19:23:29.362431 [TestWebhookProperty_AckBeforeTwoXX] [rapid] draw requests: 3
+# 2026/12/08 19:23:29.362440 [TestWebhookProperty_AckBeforeTwoXX] [rapid] draw sizes: []int{1, 1, 2}
+# 2026/12/08 19:23:29.364695 [TestWebhookProperty_AckBeforeTwoXX] [rapid] draw order: []string{"r2.1", "r1.0", "r2.0", "r0.0"}
+# 2026/12/08 19:23:29.364703 [TestWebhookProperty_AckBeforeTwoXX] [rapid] draw acked: 3
+# 2026/12/08 19:23:29.364734 [TestWebhookProperty_AckBeforeTwoXX] request 0 has unacked records but got {status:200 header:map[Content-Length:[0] Date:[Wed, 09 Dec 2026 03:23:29 GMT]] body: err:<nil> at:{wall:14032741777719193624 ext:49205876 loc:0x1020a2040}}
+# 
+v0.4.8#5780250062753689020
+0xeca0f2427ca03
+0xfca409e11a292
+0x2
+0x139fcd87e74463
+0x17a03bb6e00e4f
+0x77686875906dd
+0x0
+0x4d623d10506da
+0x1f749f90c2af54
+0x921b87ff68a1
+0x0
+0x9bf697abd4cfa
+0x336716e868cf8
+0xcd51c7cb46bbb
+0x1
+0x1750d4e96080f9
+0x1ce4e827db51bc
+0x3
+0x11a3cca4d0179f
+0x3
+0x3
+0x0
+0x9763a88445e8e
+0x0
+0x1d38eedf4d1bd2
+0x657f47610d2b1
+0x1adef29d0e61ea
+0x3
