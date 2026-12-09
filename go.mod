@@ -10,7 +10,7 @@ require (
 	github.com/dop251/goja_nodejs v0.0.0-20240418154818-2aae10d4cbcf
 	github.com/google/go-cmp v0.7.0
 	github.com/matryer/is v1.4.1
-	github.com/rs/zerolog v1.34.0
+	github.com/rs/zerolog v1.35.1
 	go.uber.org/mock v0.6.0
 	golang.org/x/time v0.14.0
 )
