@@ -23,3 +23,12 @@ install-tools:
 lint:
 	golangci-lint run
 
+
+GUARDMUT_FLAGS ?=
+
+# Guard mutation gate (tools/guardmut): removes each `// guard:` marker in
+# internal/webhook and internal/delivery and requires the named tests to fail.
+.PHONY: guardmut
+guardmut:
+	cd tools && go run ./guardmut -root .. -dirs internal/webhook,internal/delivery \
+		-baseline ../.github/guardmut-baseline.txt -guards ../.github/guardmut-guards.txt -timeout 10m $(GUARDMUT_FLAGS)
