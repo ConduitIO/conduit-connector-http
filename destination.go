@@ -30,6 +30,7 @@ import (
 	"github.com/Masterminds/sprig/v3"
 	"github.com/conduitio-labs/conduit-connector-http/internal/delivery"
 	"github.com/conduitio-labs/conduit-connector-http/internal/httpcore"
+	"github.com/conduitio-labs/conduit-connector-http/internal/preset"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
@@ -41,6 +42,9 @@ type Destination struct {
 	header  http.Header
 	urlTmpl *template.Template
 	del     *delivery.Deliverer
+	// pw writes through the configured preset; nil without one.
+	pw          *preset.Writer
+	connectorID string
 }
 
 func (d *Destination) Config() sdk.DestinationConfig {
@@ -133,6 +137,49 @@ type DestinationConfig struct {
 	//
 	// Deprecated: it will be removed; set acceptStatus instead.
 	LegacyStatusHandling bool `json:"legacyStatusHandling"`
+
+	// Preset names a receiver profile that fixes the request shape, batch
+	// limits, auth, response classification and what a success response
+	// means: `none` (plain HTTP, the default) or `splunk-hec` (Splunk HTTP
+	// Event Collector). With a preset, url is the receiver's base url
+	// (scheme, host, port and an optional path prefix), the preset sends one
+	// request per batch of up to 1000 records or 1 MiB, and method,
+	// batchMode, acceptStatus, followRedirects, legacyStatusHandling and
+	// params cannot be set.
+	Preset string `json:"preset" default:"none" validate:"inclusion=none|splunk-hec"`
+
+	// AuthToken is the receiver's token for a preset (for splunk-hec, the HEC
+	// token, sent as `Authorization: Splunk <token>`).
+	AuthToken string `json:"auth.token"`
+
+	// SplunkAck is what counts as written for splunk-hec. `indexer` (default)
+	// waits for HEC indexer acknowledgment: a record is written when the ack
+	// id of its request reports true, which needs indexer acknowledgment
+	// (useACK) on the token and is available in Splunk Enterprise only.
+	// `accepted` counts HEC's 200, which means HEC queued the data, not that
+	// it was indexed: records can be lost if Splunk fails before indexing
+	// them. Name it only for a HEC without indexer acknowledgment (Splunk
+	// Cloud).
+	SplunkAck string `json:"splunk.ack" default:"indexer" validate:"inclusion=indexer|accepted"`
+
+	// SplunkAckTimeout is how long a request waits for its ack id to report
+	// true before it is sent again (at-least-once: the resend may duplicate
+	// events in Splunk). After maxRetries resends the write fails with
+	// `http.preset.ack_timeout`.
+	SplunkAckTimeout time.Duration `json:"splunk.ack.timeout" default:"2m"`
+
+	// SplunkAckPollInterval is the longest wait between two acknowledgment
+	// polls. Polls start after 50 ms and back off to it.
+	SplunkAckPollInterval time.Duration `json:"splunk.ack.pollInterval" default:"1s"`
+
+	// SplunkIndex sets the index of every event (empty: the token's default).
+	SplunkIndex string `json:"splunk.index"`
+	// SplunkSource sets the source of every event.
+	SplunkSource string `json:"splunk.source"`
+	// SplunkSourcetype sets the sourcetype of every event.
+	SplunkSourcetype string `json:"splunk.sourcetype"`
+	// SplunkHost sets the host of every event.
+	SplunkHost string `json:"splunk.host"`
 }
 
 const (
@@ -213,6 +260,7 @@ func (c *DestinationConfig) Validate(ctx context.Context) error {
 			errs = append(errs, destErr(httpcore.CodeConfigInvalid, "idempotencyHeader", "use a valid header name", "%v", err))
 		}
 	}
+	errs = append(errs, c.validatePreset(hdr)...)
 
 	return errors.Join(errs...)
 }
@@ -275,6 +323,9 @@ func (d *Destination) Open(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if d.config.Preset != presetNone {
+		return d.openPreset(ctx, pin)
+	}
 	idemHeader := d.config.IdempotencyHeader
 	if !d.config.IdempotencyKeyEnabled {
 		idemHeader = ""
@@ -335,6 +386,9 @@ func (d *Destination) Open(ctx context.Context) error {
 // or an accepted status. In per-record mode a failure at record i returns i
 // (the prefix contract); in batch mode a failure returns 0 for the whole batch.
 func (d *Destination) Write(ctx context.Context, records []opencdc.Record) (int, error) {
+	if d.pw != nil {
+		return d.pw.Write(ctx, records)
+	}
 	if d.config.BatchMode != batchNone {
 		if err := d.sendBatch(ctx, records); err != nil {
 			return 0, err
@@ -466,6 +520,9 @@ func recordHeaders(base http.Header, record opencdc.Record) http.Header {
 func (d *Destination) Teardown(ctx context.Context) error {
 	if d.del != nil {
 		d.del.CloseIdleConnections()
+	}
+	if d.pw != nil {
+		forgetAckMode(d.connectorID, d.config.Preset)
 	}
 	return nil
 }

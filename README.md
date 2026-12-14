@@ -9,6 +9,9 @@ Run `make build` to build the connector's binary.
 ## Testing
 Run `make test` to run all the unit tests. 
 
+Run `make test-splunk` to run the `splunk-hec` preset's integration tests against Splunk Enterprise in a container
+(`test/splunk/docker-compose.yml`, an amd64 image pinned by digest; `make test-splunk-down` removes it).
+
 ## Source
 The HTTP source connector pulls data from the HTTP URL every `pollingPeriod`, the source adds the `params` and `headers`
 to the request, and sends it to the URL with the specified `method` from the `Configuration`. The returned data is
@@ -647,6 +650,58 @@ the write instead of sending it. Set `recordHeaders: true` to send `X-Conduit-Op
 `delete` or `snapshot`) and `X-Conduit-Key` (the record key's bytes, base64 encoded) on every request: a delete then
 arrives with an empty body and the key that identifies it. Without `recordHeaders` the requests are unchanged.
 
+### Presets
+
+A preset is a receiver profile: it fixes the request shape, the batch limits, the auth, how a response is classified
+(including a partial failure inside a 2xx or a 4xx) and what a success response means. With a preset, `url` is the
+receiver's base url, and `method`, `batchMode`, `acceptStatus`, `followRedirects`, `legacyStatusHandling` and `params`
+cannot be set. `requestTimeout`, `maxRetries`, `retryBudget`, `allowHosts` and `validateConnection` still apply.
+
+#### `splunk-hec`: Splunk HTTP Event Collector
+
+```yaml
+destination: http
+settings:
+  preset: splunk-hec
+  url: https://splunk.example.com:8088
+  auth.token: ${SPLUNK_HEC_TOKEN}
+  splunk.index: security          # optional; also splunk.source, splunk.sourcetype, splunk.host
+  splunk.ack: indexer             # indexer (default) | accepted
+```
+
+Each record's `payload.after` becomes one HEC event: JSON is sent as JSON, UTF-8 text as a JSON string. A record with
+no payload (a delete), or one that is neither JSON nor UTF-8 text, fails with `http.preset.record_unsupported`. Up to
+1000 records or 1 MiB go in one request to `/services/collector/event`, on a channel (a GUID) chosen at Open.
+
+**When is a record written?** With `splunk.ack: indexer` (the default) a 200 from HEC is not enough: it only means HEC
+queued the data. The destination polls `/services/collector/ack` with the request's `ackId` and reports the records
+written only when it answers `true`. This needs indexer acknowledgment (`useACK`) on the token, which Splunk
+Enterprise offers; Splunk's documentation says Splunk Cloud offers it only for Kinesis Firehose. If no `true` arrives within
+`splunk.ack.timeout` (2 minutes), the records are sent again, up to `maxRetries` times; Splunk may then hold them
+twice (at-least-once). At Open, with `validateConnection`, the destination checks `/services/collector/health` and
+that the token has indexer acknowledgment, and refuses to open with `http.preset.config_rejected` if it does not.
+
+`splunk.ack: accepted` counts HEC's 200 as written. Records can then be lost if Splunk fails before indexing them.
+It is never the default; name it only for a HEC without indexer acknowledgment. The destination logs the ack mode at
+Open (a warning in `accepted` mode) and sets the gauge `conduit_http_preset_ack_mode{connector_id,preset,mode}`.
+
+**Errors** are classified by the HEC code, not only the HTTP status:
+
+| HEC response | What happens |
+| --- | --- |
+| `invalid-event-number` N with code 6, 12, 13 or 15 (bad event data) | Record N fails with `http.preset.record_rejected` (the pipeline's DLQ policy applies). Records before N are written only when the response's `ackId` reports `true`; otherwise they are sent again. |
+| Code 1, 2, 3, 4 (token), 7 (index), 10, 11 (channel), 14 (ack disabled), 16 | `http.preset.config_rejected`: every record of the request would fail the same way. |
+| 429, 5xx, code 8, 9, 18 to 20 | Retried with backoff (honoring `Retry-After`), then `http.preset.retries_exhausted`. |
+| Anything else (a body that is not a HEC response, a 2xx with a non-zero code, an out-of-range event number) | `http.preset.response_unattributable`; no record of the request is written. |
+| No `true` for an `ackId` after every resend | `http.preset.ack_timeout`; counted in `conduit_http_ack_timeouts_total`. |
+
+Limits of the SDK's write contract: a write reports the records before the first failure as written and fails every
+record from that failure on. So when record N fails, the records after it in the same batch fail with it and follow
+the pipeline's DLQ policy (with the default policy the pipeline stops and they are redelivered after a restart). For
+the same reason `http.preset.config_rejected` fails the batch's records rather than leaving them unacknowledged: keep
+the default DLQ policy (stop on the first failure) so that a configuration error stops the pipeline instead of
+sending records to the DLQ.
+
 ### Configuration
 
 <!-- readmegen:destination.parameters.yaml -->
@@ -685,6 +740,11 @@ pipelines:
           # Type: string
           # Required: no
           allowHosts: ""
+          # AuthToken is the receiver's token for a preset (for splunk-hec, the
+          # HEC token, sent as `Authorization: Splunk <token>`).
+          # Type: string
+          # Required: no
+          auth.token: ""
           # BatchMode sends one request per Conduit batch instead of one per
           # record: `ndjson` (one payload.after per line) or `json-array`. The
           # receiver gives no per-record result, so a failed request fails the
@@ -748,6 +808,17 @@ pipelines:
           # Type: string
           # Required: no
           params.*: ""
+          # Preset names a receiver profile that fixes the request shape, batch
+          # limits, auth, response classification and what a success response
+          # means: `none` (plain HTTP, the default) or `splunk-hec` (Splunk HTTP
+          # Event Collector). With a preset, url is the receiver's base url
+          # (scheme, host, port and an optional path prefix), the preset sends
+          # one request per batch of up to 1000 records or 1 MiB, and method,
+          # batchMode, acceptStatus, followRedirects, legacyStatusHandling and
+          # params cannot be set.
+          # Type: string
+          # Required: no
+          preset: "none"
           # RecordHeaders adds the record's identity to every request, so the
           # receiver can tell which record a request is about and what happened
           # to it: the header `X-Conduit-Operation` (create, update, delete or
@@ -776,6 +847,46 @@ pipelines:
           # Type: duration
           # Required: no
           retryBudget: "60s"
+          # SplunkAck is what counts as written for splunk-hec. `indexer`
+          # (default) waits for HEC indexer acknowledgment: a record is written
+          # when the ack id of its request reports true, which needs indexer
+          # acknowledgment (useACK) on the token and is available in Splunk
+          # Enterprise only. `accepted` counts HEC's 200, which means HEC queued
+          # the data, not that it was indexed: records can be lost if Splunk
+          # fails before indexing them. Name it only for a HEC without indexer
+          # acknowledgment (Splunk Cloud).
+          # Type: string
+          # Required: no
+          splunk.ack: "indexer"
+          # SplunkAckPollInterval is the longest wait between two acknowledgment
+          # polls. Polls start after 50 ms and back off to it.
+          # Type: duration
+          # Required: no
+          splunk.ack.pollInterval: "1s"
+          # SplunkAckTimeout is how long a request waits for its ack id to
+          # report true before it is sent again (at-least-once: the resend may
+          # duplicate events in Splunk). After maxRetries resends the write
+          # fails with `http.preset.ack_timeout`.
+          # Type: duration
+          # Required: no
+          splunk.ack.timeout: "2m"
+          # SplunkHost sets the host of every event.
+          # Type: string
+          # Required: no
+          splunk.host: ""
+          # SplunkIndex sets the index of every event (empty: the token's
+          # default).
+          # Type: string
+          # Required: no
+          splunk.index: ""
+          # SplunkSource sets the source of every event.
+          # Type: string
+          # Required: no
+          splunk.source: ""
+          # SplunkSourcetype sets the sourcetype of every event.
+          # Type: string
+          # Required: no
+          splunk.sourcetype: ""
           # ValidateConnection sends a HEAD request when opening the connector
           # to check if the connection works.
           # Type: bool
