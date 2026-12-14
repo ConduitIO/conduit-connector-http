@@ -1,7 +1,7 @@
 name: guardmut
 
 # Guard-mutation gate. Data-path guards are marked with `// guard: <name>` in
-# internal/webhook and internal/delivery. tools/guardmut (copied unchanged from
+# internal/webhook, internal/delivery and internal/preset. tools/guardmut (copied unchanged from
 # ConduitIO/conduit@f1b79bf78) removes each marked guard in turn and runs the
 # tests named by the marker; a guard whose removal leaves them green SURVIVED,
 # which fails the job unless it is in .github/guardmut-baseline.txt. The

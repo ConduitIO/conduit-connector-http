@@ -1,0 +1,17 @@
+# Splunk Enterprise for the splunk-hec preset's integration tests
+# (`make test-splunk`). The image is pinned by digest: 10.6.2 is the tag, the
+# server reports 10.6.2.5 (build b07ce3b48d58). HEC listens without TLS on
+# 58088; the management API (self-signed TLS) on 58089. The tests create the
+# HEC tokens they need.
+services:
+  splunk:
+    image: splunk/splunk:10.6.2@sha256:45c8805dc17fbd910665cb99c804d2dedc95c644e72196190bb9f6a614809f25
+    platform: linux/amd64
+    environment:
+      SPLUNK_START_ARGS: --accept-license
+      SPLUNK_GENERAL_TERMS: --accept-sgt-current-at-splunk-com
+      SPLUNK_PASSWORD: conduit-hec-it
+      SPLUNK_HEC_SSL: "false"
+    ports:
+      - "127.0.0.1:58088:8088"
+      - "127.0.0.1:58089:8089"

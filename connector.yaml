@@ -392,6 +392,13 @@ specification:
         type: string
         default: ""
         validations: []
+      - name: auth.token
+        description: |-
+          AuthToken is the receiver's token for a preset (for splunk-hec, the HEC
+          token, sent as `Authorization: Splunk <token>`).
+        type: string
+        default: ""
+        validations: []
       - name: batchMode
         description: |-
           BatchMode sends one request per Conduit batch instead of one per record:
@@ -467,6 +474,21 @@ specification:
         type: string
         default: ""
         validations: []
+      - name: preset
+        description: |-
+          Preset names a receiver profile that fixes the request shape, batch
+          limits, auth, response classification and what a success response
+          means: `none` (plain HTTP, the default) or `splunk-hec` (Splunk HTTP
+          Event Collector). With a preset, url is the receiver's base url
+          (scheme, host, port and an optional path prefix), the preset sends one
+          request per batch of up to 1000 records or 1 MiB, and method,
+          batchMode, acceptStatus, followRedirects, legacyStatusHandling and
+          params cannot be set.
+        type: string
+        default: none
+        validations:
+          - type: inclusion
+            value: none,splunk-hec
       - name: recordHeaders
         description: |-
           RecordHeaders adds the record's identity to every request, so the
@@ -498,6 +520,57 @@ specification:
           fails the write, so the pipeline's error policy applies.
         type: duration
         default: 60s
+        validations: []
+      - name: splunk.ack
+        description: |-
+          SplunkAck is what counts as written for splunk-hec. `indexer` (default)
+          waits for HEC indexer acknowledgment: a record is written when the ack
+          id of its request reports true, which needs indexer acknowledgment
+          (useACK) on the token and is available in Splunk Enterprise only.
+          `accepted` counts HEC's 200, which means HEC queued the data, not that
+          it was indexed: records can be lost if Splunk fails before indexing
+          them. Name it only for a HEC without indexer acknowledgment (Splunk
+          Cloud).
+        type: string
+        default: indexer
+        validations:
+          - type: inclusion
+            value: indexer,accepted
+      - name: splunk.ack.pollInterval
+        description: |-
+          SplunkAckPollInterval is the longest wait between two acknowledgment
+          polls. Polls start after 50 ms and back off to it.
+        type: duration
+        default: 1s
+        validations: []
+      - name: splunk.ack.timeout
+        description: |-
+          SplunkAckTimeout is how long a request waits for its ack id to report
+          true before it is sent again (at-least-once: the resend may duplicate
+          events in Splunk). After maxRetries resends the write fails with
+          `http.preset.ack_timeout`.
+        type: duration
+        default: 2m
+        validations: []
+      - name: splunk.host
+        description: SplunkHost sets the host of every event.
+        type: string
+        default: ""
+        validations: []
+      - name: splunk.index
+        description: 'SplunkIndex sets the index of every event (empty: the token''s default).'
+        type: string
+        default: ""
+        validations: []
+      - name: splunk.source
+        description: SplunkSource sets the source of every event.
+        type: string
+        default: ""
+        validations: []
+      - name: splunk.sourcetype
+        description: SplunkSourcetype sets the sourcetype of every event.
+        type: string
+        default: ""
         validations: []
       - name: validateConnection
         description: ValidateConnection sends a HEAD request when opening the connector to check if the connection works.

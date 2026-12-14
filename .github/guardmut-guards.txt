@@ -1,4 +1,4 @@
-# Every `// guard:` marker in internal/webhook and internal/delivery. tools/guardmut
+# Every `// guard:` marker in internal/webhook, internal/delivery and internal/preset. tools/guardmut
 # (wired in the CI PR of the HTTP series) fails when a name here has no marker
 # (deleted or renamed) and when a marker is missing here. The workflow also fails
 # a PR that removes a line unless its body has `guardmut-removed: <reason>`.
@@ -8,6 +8,14 @@ destination-permanent-not-retried
 destination-redirect-not-success
 destination-unexpected-2xx
 destination-unknown-outcome
+preset-async-needs-ticket
+preset-async-waits-for-confirmation
+preset-failed-index-in-range
+preset-resend-after-rejected
+preset-reset-on-transport-error
+preset-ticket-issued-once
+preset-written-only-when-confirmed
+splunk-event-number-codes
 webhook-2xx-after-ack
 webhook-ack-timeout-deadline
 webhook-auth-before-parse
