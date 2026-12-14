@@ -689,18 +689,36 @@ Open (a warning in `accepted` mode) and sets the gauge `conduit_http_preset_ack_
 
 | HEC response | What happens |
 | --- | --- |
-| `invalid-event-number` N with code 6, 12, 13 or 15 (bad event data) | Record N fails with `http.preset.record_rejected` (the pipeline's DLQ policy applies). Records before N are written only when the response's `ackId` reports `true`; otherwise they are sent again. |
+| `invalid-event-number` N with code 6, 12, 13 or 15 (bad event data) | Record N fails with `http.preset.record_rejected` (the pipeline's DLQ policy applies). Records before N are written only when the response's `ackId` reports `true`; otherwise they are sent again. Records after N are sent again in their own request and confirmed by the same rule before the write returns (see below). |
 | Code 1, 2, 3, 4 (token), 7 (index), 10, 11 (channel), 14 (ack disabled), 16 | `http.preset.config_rejected`: every record of the request would fail the same way. |
 | 429, 5xx, code 8, 9, 18 to 20 | Retried with backoff (honoring `Retry-After`), then `http.preset.retries_exhausted`. |
 | Anything else (a body that is not a HEC response, a 2xx with a non-zero code, an out-of-range event number) | `http.preset.response_unattributable`; no record of the request is written. |
 | No `true` for an `ackId` after every resend | `http.preset.ack_timeout`; counted in `conduit_http_ack_timeouts_total`. |
 
-Limits of the SDK's write contract: a write reports the records before the first failure as written and fails every
-record from that failure on. So when record N fails, the records after it in the same batch fail with it and follow
-the pipeline's DLQ policy (with the default policy the pipeline stops and they are redelivered after a restart). For
-the same reason `http.preset.config_rejected` fails the batch's records rather than leaving them unacknowledged: keep
-the default DLQ policy (stop on the first failure) so that a configuration error stops the pipeline instead of
-sending records to the DLQ.
+**Records after a refused one.** A write reports the records before the first failure as written and fails every
+record from that failure on (the SDK's write contract). So when record N is refused, the destination first sends the
+records after N again, as their own request, and confirms them with the same ack rule (in `indexer` mode, their
+`ackId` must report `true`). Only then does the write return the error at N. Those records are then in Splunk, yet the
+SDK fails them with N: their redelivery after a restart, or their copy in the DLQ, is a **duplicate**. The error says
+how many of them were confirmed, and counts only confirmed ones. A further refused record among them is handled the
+same way, up to 16 per write; past that, and when their resend fails, the remaining records are only failed, not
+sent. In `accepted` mode the same applies, and the records before N, which carry no `ackId`, are sent again as well,
+so they are duplicated in Splunk.
+
+**Configuration errors and the DLQ policy.** `http.preset.config_rejected` fails the batch's records rather than leaving
+them unacknowledged, because the SDK has no way to stop a destination without failing its records. Keep the default
+DLQ policy (stop on the first failure) so that a configuration error stops the pipeline instead of sending records to
+the DLQ. The planned fix is an engine change that lets a destination's write declare a fatal code
+([ConduitIO/conduit#3800](https://github.com/ConduitIO/conduit/issues/3800)).
+
+**Restarts and load balancers.** HEC numbers `ackId`s per channel from 0, and a splunkd restart starts again from 0 on
+the same channel (verified on 10.6.2.5). An `ackId` that comes back twice therefore cannot tell which request it is
+about. When that happens, or when a request ends without an answer, the destination discards every `ackId` it is
+waiting for, moves to a new channel and sends those records again (they may be duplicated, never lost). Behind a load
+balancer, indexer acknowledgment needs sticky sessions: every request of a channel, ack polls included, must reach the
+same HEC node, or the `ackId`s of different nodes collide and the records are resent until `http.preset.ack_timeout`.
+Splunk sets no cookie of its own; the destination keeps cookies in memory, so a load balancer that pins a client by
+cookie works.
 
 ### Configuration
 

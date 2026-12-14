@@ -203,9 +203,11 @@ func TestSplunkIntegration_IndexerAck(t *testing.T) {
 	s.waitFor(t, run, "all 2500 indexed", func(c map[int]int) bool { return len(c) == 2500 })
 }
 
-// P9: record 2 is refused (blank event, code 13). The 400 carries an ack id;
-// records 0 and 1 are written once it reports true, record 2 fails with
-// record_rejected, and record 3 is not indexed by that request.
+// P9 and the decision on #114: record 2 is refused (blank event, code 13).
+// The 400 carries an ack id; records 0 and 1 are written once it reports
+// true. Records 3 to 5 were not taken by that request: the destination sends
+// them again and confirms them before Write returns (2, record_rejected), so
+// they are indexed without any redelivery, although the SDK nacks them.
 func TestSplunkIntegration_PartialFailure(t *testing.T) {
 	s := splunkEnv(t)
 	d, err := s.open(t, nil)
@@ -213,26 +215,23 @@ func TestSplunkIntegration_PartialFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := itRun()
-	recs := itRecords(run, 0, 4)
+	recs := itRecords(run, 0, 6)
 	recs[2].Payload.After = opencdc.RawData(`"   "`)
 	n, err := d.Write(context.Background(), recs)
 	if n != 2 {
 		t.Fatalf("n=%d err=%v", n, err)
 	}
 	wantPresetCode(t, err, preset.CodeRecordRejected)
-	if !strings.Contains(err.Error(), "vendor code 13") {
-		t.Fatalf("error does not carry the HEC code: %v", err)
+	// Indexed without any redelivery: Write already returned an error.
+	c := s.waitFor(t, run, "records 0, 1, 3, 4, 5 indexed", func(c map[int]int) bool {
+		return c[0] == 1 && c[1] == 1 && c[3] == 1 && c[4] == 1 && c[5] == 1
+	})
+	if c[2] != 0 {
+		t.Fatalf("the refused record was indexed: %v", c)
 	}
-	c := s.waitFor(t, run, "records 0 and 1 indexed", func(c map[int]int) bool { return c[0] == 1 && c[1] == 1 })
-	if c[3] != 0 {
-		t.Fatalf("record 3 was indexed by the refused request: %v", c)
+	if !strings.Contains(err.Error(), "vendor code 13") || !strings.Contains(err.Error(), "3 of the 3 records after it") {
+		t.Fatalf("error does not carry the HEC code and the confirmed count: %v", err)
 	}
-	// Redelivery of record 3 (what the engine does after the pipeline restarts).
-	n, err = d.Write(context.Background(), recs[3:])
-	if err != nil || n != 1 {
-		t.Fatalf("redelivery: n=%d err=%v", n, err)
-	}
-	s.waitFor(t, run, "record 3 indexed after redelivery", func(c map[int]int) bool { return c[3] == 1 })
 }
 
 func TestSplunkIntegration_ConfigErrors(t *testing.T) {

@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -73,6 +74,13 @@ func (f *fakeHEC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		k := len(f.requests)
 		f.requests = append(f.requests, evs)
 		status, resp := f.event(k, evs)
+		if status < 0 {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
 		w.WriteHeader(status)
 		_, _ = io.WriteString(w, resp)
 	case "/services/collector/ack":
@@ -223,7 +231,8 @@ func TestWriter_PartialFailureWithConfirmedTicket(t *testing.T) {
 }
 
 // Without an ack id the events before the refused one cannot be confirmed:
-// they are sent again, alone, and only then counted.
+// they are sent again, alone, and only then counted. The events after it go
+// out in their own request.
 func TestWriter_PartialFailureWithoutTicketResendsThePrefix(t *testing.T) {
 	f, url := newFake(t, func(k int, _ []string) (int, string) {
 		if k == 0 {
@@ -237,8 +246,8 @@ func TestWriter_PartialFailureWithoutTicketResendsThePrefix(t *testing.T) {
 	}
 	wantCode(t, err, CodeRecordRejected)
 	reqs, _ := f.snapshot()
-	if len(reqs) != 2 || fmt.Sprint(reqs[1]) != fmt.Sprint([]string{ev(0), ev(1)}) {
-		t.Fatalf("resend carried %v", reqs)
+	if len(reqs) != 3 || fmt.Sprint(reqs[1]) != fmt.Sprint([]string{ev(0), ev(1)}) || fmt.Sprint(reqs[2]) != fmt.Sprint([]string{ev(3)}) {
+		t.Fatalf("requests %v", reqs)
 	}
 }
 
@@ -249,15 +258,226 @@ func TestWriter_PartialFailureTicketNeverTrueResendsThePrefix(t *testing.T) {
 		if k == 0 {
 			return 400, `{"text":"Invalid data format","code":6,"invalid-event-number":1,"ackId":0}`
 		}
-		return 200, `{"text":"Success","code":0,"ackId":1}`
-	}, func(id uint64) bool { return id == 1 })
+		return 200, fmt.Sprintf(`{"text":"Success","code":0,"ackId":%d}`, k)
+	}, func(id uint64) bool { return id >= 1 })
 	n, err := newTestWriter(t, url, SplunkAckIndexer).Write(context.Background(), records(3))
 	if n != 1 {
 		t.Fatalf("n=%d", n)
 	}
 	wantCode(t, err, CodeRecordRejected)
-	if reqs, _ := f.snapshot(); len(reqs) != 2 || len(reqs[1]) != 1 {
+	reqs, _ := f.snapshot()
+	if len(reqs) != 3 || fmt.Sprint(reqs[1]) != fmt.Sprint([]string{ev(2)}) || fmt.Sprint(reqs[2]) != fmt.Sprint([]string{ev(0)}) {
 		t.Fatalf("requests %v", reqs)
+	}
+}
+
+// badHEC refuses the first event of a request that carries "bad" (code 13,
+// with an ack id from a per-channel counter) and takes the rest.
+func badHEC(t *testing.T, ack func(uint64) bool) (*fakeHEC, string) {
+	return newFake(t, func(k int, evs []string) (int, string) {
+		for i, e := range evs {
+			if strings.Contains(e, "bad") {
+				return 400, fmt.Sprintf(`{"text":"Event field cannot be blank","code":13,"invalid-event-number":%d,"ackId":%d}`, i, k)
+			}
+		}
+		return 200, fmt.Sprintf(`{"text":"Success","code":0,"ackId":%d}`, k)
+	}, ack)
+}
+
+func withBad(n int, bad ...int) []opencdc.Record {
+	recs := records(n)
+	for _, b := range bad {
+		recs[b].Payload.After = opencdc.RawData(fmt.Sprintf(`{"n":%d,"bad":true}`, b))
+	}
+	return recs
+}
+
+// Decision on #114: the records after a refused one are sent again and
+// confirmed inside the same Write, so the receiver has them although Write
+// returns an error at the refused record.
+func TestWriter_RecordsAfterTheRejectedOneAreSentAndConfirmed(t *testing.T) {
+	f, url := badHEC(t, func(uint64) bool { return true })
+	n, err := newTestWriter(t, url, SplunkAckIndexer).Write(context.Background(), withBad(6, 2))
+	if n != 2 {
+		t.Fatalf("n=%d", n)
+	}
+	wantCode(t, err, CodeRecordRejected)
+	if !strings.Contains(err.Error(), "3 of the 3 records after it") {
+		t.Fatalf("error does not state the confirmed records: %v", err)
+	}
+	reqs, polls := f.snapshot()
+	if len(reqs) != 2 || fmt.Sprint(reqs[1]) != fmt.Sprint([]string{ev(3), ev(4), ev(5)}) || polls == 0 {
+		t.Fatalf("requests %v polls %d", reqs, polls)
+	}
+}
+
+// The resent records are claimed only through their own confirmed ticket.
+func TestWriter_RecordsAfterTheRejectedOneUnconfirmedAreNotClaimed(t *testing.T) {
+	_, url := badHEC(t, func(id uint64) bool { return id == 0 })
+	n, err := newTestWriter(t, url, SplunkAckIndexer).Write(context.Background(), withBad(6, 2))
+	if n != 2 {
+		t.Fatalf("n=%d", n)
+	}
+	wantCode(t, err, CodeRecordRejected)
+	if !strings.Contains(err.Error(), "0 of the 3 records after it") {
+		t.Fatalf("error claims more than was confirmed: %v", err)
+	}
+}
+
+func TestWriter_SeveralRejectionsInTheTail(t *testing.T) {
+	f, url := badHEC(t, func(uint64) bool { return true })
+	n, err := newTestWriter(t, url, SplunkAckIndexer).Write(context.Background(), withBad(10, 2, 5, 7))
+	if n != 2 {
+		t.Fatalf("n=%d", n)
+	}
+	wantCode(t, err, CodeRecordRejected)
+	if !strings.Contains(err.Error(), "5 of the 7 records after it") {
+		t.Fatalf("error: %v", err)
+	}
+	reqs, _ := f.snapshot()
+	want := [][]int{{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, {3, 4, 5, 6, 7, 8, 9}, {6, 7, 8, 9}, {8, 9}}
+	if len(reqs) != len(want) {
+		t.Fatalf("requests %v", reqs)
+	}
+	for i, w := range want {
+		if len(reqs[i]) != len(w) || !strings.Contains(reqs[i][0], fmt.Sprintf(`"n":%d`, w[0])) {
+			t.Fatalf("request %d carried %v, want n=%v", i, reqs[i], w)
+		}
+	}
+}
+
+// Every record refused: the resends stop after maxRejectionsPerWrite.
+func TestWriter_RejectionsAreBounded(t *testing.T) {
+	bad := make([]int, 100)
+	for i := range bad {
+		bad[i] = i
+	}
+	f, url := badHEC(t, func(uint64) bool { return true })
+	n, err := newTestWriter(t, url, SplunkAckIndexer).Write(context.Background(), withBad(100, bad...))
+	if n != 0 {
+		t.Fatalf("n=%d", n)
+	}
+	wantCode(t, err, CodeRecordRejected)
+	if reqs, _ := f.snapshot(); len(reqs) != maxRejectionsPerWrite+1 {
+		t.Fatalf("%d requests, want %d (the original and one per handled refusal)", len(reqs), maxRejectionsPerWrite+1)
+	}
+}
+
+func TestWriter_AcceptedModeSendsTheRecordsAfterTheRejectedOne(t *testing.T) {
+	f, url := newFake(t, func(k int, evs []string) (int, string) {
+		if k == 0 {
+			return 400, `{"text":"Event field cannot be blank","code":13,"invalid-event-number":1}`
+		}
+		return 200, `{"text":"Success","code":0}`
+	}, nil)
+	n, err := newTestWriter(t, url, SplunkAckAccepted).Write(context.Background(), records(3))
+	if n != 1 {
+		t.Fatalf("n=%d", n)
+	}
+	wantCode(t, err, CodeRecordRejected)
+	if !strings.Contains(err.Error(), "1 of the 1 records after it") {
+		t.Fatalf("error: %v", err)
+	}
+	if reqs, _ := f.snapshot(); len(reqs) != 3 {
+		t.Fatalf("requests %v", reqs)
+	}
+}
+
+// A resend after an ack timeout comes back as a partial failure: the prefix is
+// confirmed by the new ticket and the record after the refused one is sent.
+func TestWriter_AckTimeoutResendThenPartialFailure(t *testing.T) {
+	f, url := newFake(t, func(k int, _ []string) (int, string) {
+		switch k {
+		case 0:
+			return 200, `{"text":"Success","code":0,"ackId":0}`
+		case 1:
+			return 400, `{"text":"Invalid data format","code":6,"invalid-event-number":1,"ackId":1}`
+		}
+		return 200, fmt.Sprintf(`{"text":"Success","code":0,"ackId":%d}`, k)
+	}, func(id uint64) bool { return id >= 1 })
+	n, err := newTestWriter(t, url, SplunkAckIndexer).Write(context.Background(), records(3))
+	if n != 1 {
+		t.Fatalf("n=%d", n)
+	}
+	wantCode(t, err, CodeRecordRejected)
+	reqs, _ := f.snapshot()
+	if len(reqs) != 3 || fmt.Sprint(reqs[2]) != fmt.Sprint([]string{ev(2)}) {
+		t.Fatalf("requests %v", reqs)
+	}
+}
+
+// Reviewer finding on #114: two requests holding the same ack id. One "true"
+// must not confirm both: HEC answers for one channel counter, which a restart
+// resets and which each node behind a load balancer keeps separately.
+func TestWriter_RepeatedTicketCannotConfirmTwoRequests(t *testing.T) {
+	_, url := newFake(t, func(int, []string) (int, string) {
+		return 200, `{"text":"Success","code":0,"ackId":0}`
+	}, func(uint64) bool { return true })
+	w := newTestWriter(t, url, SplunkAckIndexer)
+	n, err := w.Write(context.Background(), records(2500))
+	if n != 0 {
+		t.Fatalf("n=%d: records confirmed by a ticket two requests share", n)
+	}
+	wantCode(t, err, CodeAckTimeout)
+	if w.Stats().SessionResets == 0 {
+		t.Fatal("no session reset")
+	}
+}
+
+// The ack counter resets after the first request (splunkd restarted and lost
+// it): the second request gets id 0 again. The first is sent again on a new
+// channel and both are confirmed by their own ids.
+func TestWriter_RepeatedTicketAfterRestartResendsTheWaitingRequests(t *testing.T) {
+	f, url := newFake(t, func(k int, _ []string) (int, string) {
+		id := k - 1
+		if k == 0 {
+			id = 0
+		}
+		return 200, fmt.Sprintf(`{"text":"Success","code":0,"ackId":%d}`, id)
+	}, func(uint64) bool { return true })
+	n, err := newTestWriter(t, url, SplunkAckIndexer).Write(context.Background(), records(2000))
+	if err != nil || n != 2000 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	reqs, _ := f.snapshot()
+	first := 0
+	for _, r := range reqs {
+		if r[0] == ev(0) {
+			first++
+		}
+	}
+	if first != 2 {
+		t.Fatalf("the first request was sent %d times, want 2 (%d requests)", first, len(reqs))
+	}
+}
+
+// The second request reaches HEC and its answer is lost (a restart mid
+// request): its ack id is never seen, so the retry's id does not repeat one.
+// The waiting first request must still be sent again: a "true" for its id
+// could be about the lost request's data.
+func TestWriter_TransportErrorDiscardsWaitingTickets(t *testing.T) {
+	f, url := newFake(t, func(k int, _ []string) (int, string) {
+		switch k {
+		case 0:
+			return 200, `{"text":"Success","code":0,"ackId":0}`
+		case 1:
+			return -1, "" // connection closed, no answer
+		}
+		return 200, fmt.Sprintf(`{"text":"Success","code":0,"ackId":%d}`, k-1)
+	}, func(uint64) bool { return true })
+	n, err := newTestWriter(t, url, SplunkAckIndexer).Write(context.Background(), records(2000))
+	if err != nil || n != 2000 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	reqs, _ := f.snapshot()
+	first := 0
+	for _, r := range reqs {
+		if r[0] == ev(0) {
+			first++
+		}
+	}
+	if first != 2 {
+		t.Fatalf("the first request was sent %d times, want 2", first)
 	}
 }
 

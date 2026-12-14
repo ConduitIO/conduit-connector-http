@@ -152,6 +152,10 @@ type Preset interface {
 	// result is not confirmed. An *httpcore.Error with CodeConfigRejected
 	// stops the destination; any other error means "unknown, ask again".
 	Poll(ctx context.Context, c *http.Client, tickets []string) (map[string]bool, error)
+	// NewSession discards every ticket issued so far and starts a new
+	// confirmation session (Splunk: a new channel GUID). Tickets of the old
+	// session are never polled again.
+	NewSession()
 	// Check verifies at Open that the receiver is reachable and, where the
 	// class needs it, that confirmation is enabled. It sends no records.
 	Check(ctx context.Context, c *http.Client) error

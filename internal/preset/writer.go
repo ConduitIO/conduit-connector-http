@@ -56,8 +56,17 @@ type WriterConfig struct {
 
 // Stats counts what a Writer did.
 type Stats struct {
-	Requests, Resends, AckTimeouts, PartialFailures int64
+	Requests, Resends, AckTimeouts, PartialFailures, SessionResets int64
 }
+
+// maxTicketsPerSession bounds the tickets a confirmation session remembers;
+// past it the writer starts a new session between two Writes.
+const maxTicketsPerSession = 10000
+
+// maxRejectionsPerWrite bounds how many refused records one Write handles by
+// sending the records after them again. Past it the remaining records are not
+// sent again in this Write (they are nacked, as they would be anyway).
+const maxRejectionsPerWrite = 16
 
 // Writer writes records through a preset. It applies the preset's ack rule:
 // Write reports a record written only when the preset's condition holds for
@@ -69,12 +78,27 @@ type Writer struct {
 	class AckClass
 	sleep func(ctx context.Context, d time.Duration) error
 	now   func() time.Time
-	stats struct{ requests, resends, ackTimeouts, partialFailures atomic.Int64 }
+	stats struct {
+		requests, resends, ackTimeouts, partialFailures, sessionResets atomic.Int64
+	}
+
+	// seen holds every ticket issued in the current confirmation session.
+	// The receiver issues a ticket once per session (Splunk: ack ids grow
+	// per channel), so a ticket seen twice means its counter was reset (a
+	// restart) or requests reached different nodes, and no ticket of the
+	// session can be trusted.
+	seen map[string]struct{}
+
+	// State of the Write in progress.
+	events     [][]byte
+	chunks     []*chunk
+	rejections int
 }
 
 // NewWriter returns a Writer.
 func NewWriter(cfg WriterConfig) *Writer {
-	w := &Writer{cfg: cfg, p: cfg.Preset, class: cfg.Preset.AckClass(), sleep: cfg.Sleep, now: cfg.Now}
+	w := &Writer{cfg: cfg, p: cfg.Preset, class: cfg.Preset.AckClass(), sleep: cfg.Sleep, now: cfg.Now,
+		seen: map[string]struct{}{}}
 	if w.sleep == nil {
 		w.sleep = sleepCtx
 	}
@@ -86,16 +110,21 @@ func NewWriter(cfg WriterConfig) *Writer {
 
 // Stats returns a snapshot of the counters.
 func (w *Writer) Stats() Stats {
-	return Stats{w.stats.requests.Load(), w.stats.resends.Load(), w.stats.ackTimeouts.Load(), w.stats.partialFailures.Load()}
+	return Stats{w.stats.requests.Load(), w.stats.resends.Load(), w.stats.ackTimeouts.Load(),
+		w.stats.partialFailures.Load(), w.stats.sessionResets.Load()}
 }
 
 // chunk is one request's worth of consecutive events of a Write.
 type chunk struct {
 	start, end int // event indexes of this Write, end exclusive
+	// sent: submitted at least once.
+	sent bool
 	// done: the preset's ack condition holds for every event of the chunk.
 	done bool
-	// err: the chunk failed for good; it is the error reported for the
-	// record at start.
+	// rejected: the receiver refused the single event of this chunk for its
+	// data. err holds the refusal. The chunks after it are still sent.
+	rejected bool
+	// err: the chunk failed. Unless rejected, nothing after it is sent.
 	err error
 	// waiting: sent, accepted, waiting for ticket to be confirmed.
 	waiting  bool
@@ -114,7 +143,10 @@ type chunk struct {
 // for the request that carried it: a success response for AckDurable and
 // AckAccepted, a confirmed ticket for AckAsync. A partial failure at event N
 // counts the events before N only through a confirmed ticket; without one they
-// are sent again (at-least-once, may duplicate).
+// are sent again (at-least-once, may duplicate). The events after N are sent
+// again and confirmed by the same rule before Write returns (N, err), so the
+// receiver has them although the SDK nacks them: a redelivery or a DLQ copy
+// of them is a duplicate, never the only copy.
 func (w *Writer) Write(ctx context.Context, records []opencdc.Record) (int, error) {
 	events := make([][]byte, 0, len(records))
 	var encErr error
@@ -156,33 +188,51 @@ func (w *Writer) split(events [][]byte) []*chunk {
 
 // deliver sends events and returns how many leading ones are written.
 func (w *Writer) deliver(ctx context.Context, events [][]byte) (int, error) {
-	chunks := w.split(events)
-
-	// Send every chunk, so confirmations overlap. The first failure stops
-	// sending: nothing after it can be reported written.
-	for i := 0; i < len(chunks); i++ {
-		if tail := w.submit(ctx, events, chunks[i]); tail != nil || chunks[i].err != nil {
-			chunks = chunks[:i+1]
-			if tail != nil {
-				chunks = append(chunks, tail)
-			}
-			break
-		}
+	if len(w.seen) > maxTicketsPerSession {
+		// Nothing is waiting between two Writes, so no ticket is lost.
+		w.p.NewSession()
+		w.seen = map[string]struct{}{}
 	}
+	w.events, w.chunks, w.rejections = events, w.split(events), 0
+	defer func() { w.events, w.chunks = nil, nil }()
 
-	w.await(ctx, events, &chunks)
+	w.run(ctx)
 
 	n := 0
-	for _, c := range chunks {
+	for i, c := range w.chunks {
 		// Invariant 1: the written prefix ends at the first chunk whose ack
 		// condition does not hold, whatever the chunks after it did.
 		// guard: preset-written-only-when-confirmed tests=^TestWriter_ pkgs=./internal/preset
 		if !c.done {
+			if c.rejected {
+				return n, w.rejectedErr(i)
+			}
 			return n, c.failure(ctx)
 		}
 		n = c.end
 	}
 	return n, nil
+}
+
+// rejectedErr is the error of the refused chunk at i, stating how many of the
+// records after it are confirmed (and so will be duplicates when redelivered
+// or sent to the DLQ). It counts only confirmed chunks.
+func (w *Writer) rejectedErr(i int) error {
+	c := w.chunks[i]
+	after, confirmed := len(w.events)-c.end, 0
+	for _, x := range w.chunks[i+1:] {
+		if x.done {
+			confirmed += x.end - x.start
+		}
+	}
+	var herr *httpcore.Error
+	if !errors.As(c.err, &herr) || after == 0 {
+		return c.err
+	}
+	out := *herr
+	out.Msg += fmt.Sprintf("; %d of the %d records after it in this batch were sent again and confirmed "+
+		"(the receiver has those, so a redelivery or DLQ copy of them is a duplicate)", confirmed, after)
+	return &out
 }
 
 func (c *chunk) failure(ctx context.Context) error {
@@ -195,33 +245,45 @@ func (c *chunk) failure(ctx context.Context) error {
 	return errors.New("records were not confirmed (this is a bug in the preset writer)")
 }
 
-// outstanding returns the chunks before the first failed one that are not
-// done yet. Chunks after a failure cannot change the written prefix.
-func outstanding(chunks []*chunk) []*chunk {
+// open returns the chunks still in play: not done, not refused, and before the
+// first chunk that failed for good. Nothing after such a failure is sent.
+func (w *Writer) open() []*chunk {
 	var out []*chunk
-	for _, c := range chunks {
-		if c.err != nil {
+	for _, c := range w.chunks {
+		if c.err != nil && !c.rejected {
 			break
 		}
-		if !c.done {
+		if !c.done && !c.rejected {
 			out = append(out, c)
 		}
 	}
 	return out
 }
 
-// await polls confirmations, and sends again what timed out or could not be
-// confirmed, until every chunk before the first failure is done or failed.
-func (w *Writer) await(ctx context.Context, events [][]byte, chunks *[]*chunk) {
+// insertAfter puts chunks right after c in the Write's chunk list.
+func (w *Writer) insertAfter(c *chunk, add ...*chunk) {
+	for i, x := range w.chunks {
+		if x == c {
+			out := make([]*chunk, 0, len(w.chunks)+len(add))
+			out = append(out, w.chunks[:i+1]...)
+			out = append(out, add...)
+			w.chunks = append(out, w.chunks[i+1:]...)
+			return
+		}
+	}
+}
+
+// run sends, polls and sends again until every chunk in play is done or failed.
+func (w *Writer) run(ctx context.Context) {
 	interval := min(50*time.Millisecond, w.cfg.PollInterval)
-	for len(outstanding(*chunks)) > 0 {
-		w.resendDue(ctx, events, chunks)
-		w.pollWaiting(ctx, outstanding(*chunks))
-		if len(outstanding(*chunks)) == 0 {
+	for {
+		w.sendDue(ctx)
+		w.pollWaiting(ctx)
+		if len(w.open()) == 0 {
 			return
 		}
 		if err := w.sleep(ctx, interval); err != nil {
-			for _, c := range outstanding(*chunks) {
+			for _, c := range w.open() {
 				c.err = fmt.Errorf("waiting for confirmation: %w", err)
 			}
 			return
@@ -230,46 +292,58 @@ func (w *Writer) await(ctx context.Context, events [][]byte, chunks *[]*chunk) {
 	}
 }
 
-// resendDue sends again every outstanding chunk that must be resent or whose
-// confirmation timed out, within MaxResends.
-func (w *Writer) resendDue(ctx context.Context, events [][]byte, chunks *[]*chunk) {
-	now := w.now()
-	for _, c := range outstanding(*chunks) {
-		timedOut := c.waiting && !now.Before(c.deadline)
-		if !c.resend && !timedOut {
-			continue
-		}
-		if timedOut {
-			w.stats.ackTimeouts.Add(1)
-			if w.cfg.OnAckTimeout != nil {
-				w.cfg.OnAckTimeout()
-			}
-			sdk.Logger(ctx).Warn().Str("preset", w.p.Name()).Str("ticket", c.ticket).
-				Int("records", c.end-c.start).Dur("ack_timeout", w.cfg.AckTimeout).
-				Msg("no confirmation within the ack timeout, sending the records again (may duplicate)")
-		}
-		if c.resends >= w.cfg.MaxResends {
-			c.err = errf(CodeAckTimeout, "maxRetries",
-				"check the receiver's acknowledgment health, or raise the ack timeout or maxRetries",
-				"%d records were not confirmed after %d resends", c.end-c.start, c.resends)
+// sendDue sends every chunk in play that was never sent, must be sent again,
+// or whose confirmation timed out (within MaxResends), until none is due.
+// Fresh chunks go out in order without waiting for confirmations, so those
+// overlap.
+func (w *Writer) sendDue(ctx context.Context) {
+	for {
+		c, timedOut := w.nextDue()
+		if c == nil {
 			return
 		}
-		c.resends++
-		w.stats.resends.Add(1)
-		if tail := w.submit(ctx, events, c); tail != nil || c.err != nil {
-			w.cut(chunks, c, tail)
-			return // the chunk list changed
+		if c.sent {
+			if timedOut {
+				w.stats.ackTimeouts.Add(1)
+				if w.cfg.OnAckTimeout != nil {
+					w.cfg.OnAckTimeout()
+				}
+				sdk.Logger(ctx).Warn().Str("preset", w.p.Name()).Str("ticket", c.ticket).
+					Int("records", c.end-c.start).Dur("ack_timeout", w.cfg.AckTimeout).
+					Msg("no confirmation within the ack timeout, sending the records again (may duplicate)")
+			}
+			if c.resends >= w.cfg.MaxResends {
+				c.waiting, c.resend = false, false
+				c.err = errf(CodeAckTimeout, "maxRetries",
+					"check the receiver's acknowledgment health, or raise the ack timeout or maxRetries",
+					"%d records were not confirmed after %d resends", c.end-c.start, c.resends)
+				continue
+			}
+			c.resends++
+			w.stats.resends.Add(1)
+		}
+		w.submit(ctx, c)
+	}
+}
+
+func (w *Writer) nextDue() (*chunk, bool) {
+	now := w.now()
+	for _, c := range w.open() {
+		timedOut := c.waiting && !now.Before(c.deadline)
+		if !c.sent || c.resend || timedOut {
+			return c, timedOut
 		}
 	}
+	return nil, false
 }
 
 // pollWaiting asks the receiver about every waiting chunk at once. A failed
 // poll is "unknown": the chunks keep waiting until their deadline, never
 // counted as confirmed.
-func (w *Writer) pollWaiting(ctx context.Context, open []*chunk) {
+func (w *Writer) pollWaiting(ctx context.Context) {
 	var waiting []*chunk
 	var tickets []string
-	for _, c := range open {
+	for _, c := range w.open() {
 		if c.waiting {
 			waiting = append(waiting, c)
 			tickets = append(tickets, c.ticket)
@@ -294,30 +368,58 @@ func (w *Writer) pollWaiting(ctx context.Context, open []*chunk) {
 	}
 }
 
-// cut drops every chunk after c and appends tail, after c failed or split on a
-// resend.
-func (w *Writer) cut(chunks *[]*chunk, c *chunk, tail *chunk) {
-	for i, x := range *chunks {
-		if x == c {
-			*chunks = (*chunks)[:i+1]
-			if tail != nil {
-				*chunks = append(*chunks, tail)
-			}
-			return
+// resetSession discards every ticket issued so far: the preset starts a new
+// session (Splunk: a new channel) and every waiting chunk is sent again.
+// Their data may or may not be stored; a resend can only duplicate it.
+func (w *Writer) resetSession(ctx context.Context, reason string) {
+	w.stats.sessionResets.Add(1)
+	w.p.NewSession()
+	w.seen = map[string]struct{}{}
+	n := 0
+	for _, c := range w.chunks {
+		if c.waiting {
+			c.waiting, c.resend, c.ticket = false, true, ""
+			n++
 		}
 	}
+	sdk.Logger(ctx).Warn().Str("preset", w.p.Name()).Int("requests_resent", n).Str("reason", reason).
+		Msg("confirmation tickets can no longer be trusted, starting a new session and sending the waiting records again (may duplicate)")
+}
+
+// wait makes c wait for ticket, unless the ticket was issued before in this
+// session.
+func (w *Writer) wait(ctx context.Context, c *chunk, ticket string) {
+	// Invariant 1: a ticket issued twice in one session names two requests,
+	// and its "true" cannot say which one was stored (Splunk resets its ack
+	// ids on a restart; nodes behind a load balancer count separately).
+	// Confirming both on one "true" could count records that were never
+	// stored. Discard every ticket and send the waiting records again.
+	// guard: preset-ticket-issued-once tests=^TestWriter_RepeatedTicket pkgs=./internal/preset
+	if w.ticketSeen(ticket) {
+		w.resetSession(ctx, "the receiver issued ticket "+ticket+" twice")
+		c.resend = true
+		return
+	}
+	w.seen[ticket] = struct{}{}
+	c.waiting, c.ticket, c.deadline = true, ticket, w.now().Add(w.cfg.AckTimeout)
+}
+
+func (w *Writer) ticketSeen(ticket string) bool {
+	_, ok := w.seen[ticket]
+	return ok
 }
 
 // submit sends one chunk and records what the response means in its state.
-// On a partial failure it shortens c to the events before the failed one and
-// returns the failed remainder as a new, failed chunk.
-func (w *Writer) submit(ctx context.Context, events [][]byte, c *chunk) *chunk {
-	c.waiting, c.resend, c.ticket = false, false, ""
+// On a partial failure at event N it shortens c to the events before N, and
+// inserts after it the refused event N and, as a fresh chunk to send, the
+// events after N.
+func (w *Writer) submit(ctx context.Context, c *chunk) {
+	c.sent, c.waiting, c.resend, c.ticket = true, false, false, ""
 	n := c.end - c.start
-	v, err := w.send(ctx, w.p.Body(events[c.start:c.end]), n)
+	v, err := w.send(ctx, w.p.Body(w.events[c.start:c.end]), n)
 	if err != nil {
 		c.err = err
-		return nil
+		return
 	}
 	switch v.Kind {
 	case KindAccepted:
@@ -332,45 +434,65 @@ func (w *Writer) submit(ctx context.Context, events [][]byte, c *chunk) *chunk {
 				c.err = errf(CodeConfigRejected, w.p.Name()+".ack",
 					"enable indexer acknowledgment on the token, or name the accepted ack mode to accept that success only means queued",
 					"the receiver answered success without an ack id, so the records cannot be confirmed")
-				return nil
+				return
 			}
-			c.waiting, c.ticket, c.deadline = true, v.Ticket, w.now().Add(w.cfg.AckTimeout)
+			w.wait(ctx, c, v.Ticket)
 		}
-		return nil
 	case KindRecordRejected:
-		w.stats.partialFailures.Add(1)
-		// guard: preset-failed-index-in-range tests=^TestWriter_FailedIndexOutOfRangeIsUnattributable$ pkgs=./internal/preset
-		if v.FailedIndex < 0 || v.FailedIndex >= n {
-			c.err = errf(CodeResponseUnattributable, "", "report the response to the connector maintainers",
-				"the receiver named event %d of a request of %d (vendor code %s: %s)", v.FailedIndex, n, v.VendorCode, v.Reason)
-			return nil
-		}
-		failed := c.start + v.FailedIndex
-		tail := &chunk{start: failed, end: c.end, err: errf(CodeRecordRejected, "",
-			"fix the record; the records after it in this batch were not written and are nacked with it",
-			"the receiver refused record %d of the batch for its data (vendor code %s: %s)", failed, v.VendorCode, v.Reason)}
-		if v.FailedIndex == 0 {
-			c.end, c.err = tail.end, tail.err
-			return nil
-		}
-		c.end = failed
-		if w.class == AckAsync && v.HasTicket {
-			c.waiting, c.ticket, c.deadline = true, v.Ticket, w.now().Add(w.cfg.AckTimeout)
-		} else {
-			// No ticket: the events before the failed one cannot be
-			// confirmed, so they are sent again.
-			c.resend = true
-		}
-		return tail
+		w.rejected(ctx, c, v)
 	case KindConfigRejected:
 		c.err = errf(CodeConfigRejected, "", "fix the receiver or the connector configuration named in the reason",
 			"the receiver refused the request (vendor code %s: %s)", v.VendorCode, v.Reason)
-		return nil
 	default:
 		c.err = errf(CodeResponseUnattributable, "", "check the url points at the receiver's endpoint",
 			"the response cannot be attributed to records (vendor code %s: %s)", v.VendorCode, v.Reason)
-		return nil
 	}
+}
+
+// rejected handles a refusal of event v.FailedIndex of chunk c.
+func (w *Writer) rejected(ctx context.Context, c *chunk, v Verdict) {
+	w.stats.partialFailures.Add(1)
+	n := c.end - c.start
+	// guard: preset-failed-index-in-range tests=^TestWriter_FailedIndexOutOfRangeIsUnattributable$ pkgs=./internal/preset
+	if v.FailedIndex < 0 || v.FailedIndex >= n {
+		c.err = errf(CodeResponseUnattributable, "", "report the response to the connector maintainers",
+			"the receiver named event %d of a request of %d (vendor code %s: %s)", v.FailedIndex, n, v.VendorCode, v.Reason)
+		return
+	}
+	failed, end := c.start+v.FailedIndex, c.end
+	refusal := errf(CodeRecordRejected, "", "fix the record and replay it from the DLQ",
+		"the receiver refused record %d of the batch for its data (vendor code %s: %s)", failed, v.VendorCode, v.Reason)
+	w.rejections++
+
+	var add []*chunk
+	if v.FailedIndex == 0 {
+		// c becomes the refused event itself.
+		c.end, c.rejected, c.err = failed+1, true, refusal
+	} else {
+		c.end = failed
+		add = append(add, &chunk{start: failed, end: failed + 1, sent: true, rejected: true, err: refusal})
+		if w.class == AckAsync && v.HasTicket {
+			w.wait(ctx, c, v.Ticket)
+		} else {
+			// No ticket: the events before the refused one cannot be
+			// confirmed, so they are sent again.
+			c.resend = true
+		}
+	}
+	// The events after the refused one were not taken. They are sent again
+	// as their own request and confirmed by the same rule, so the receiver
+	// has them before Write returns, although the SDK nacks them with the
+	// refused record. Bounded per Write, so many refused records cannot
+	// cause unbounded resends; past the bound they are only nacked.
+	// guard: preset-resend-after-rejected tests=^TestWriter_RecordsAfterTheRejectedOneAreSentAndConfirmed$ pkgs=./internal/preset
+	if failed+1 < end {
+		rest := &chunk{start: failed + 1, end: end}
+		if w.rejections > maxRejectionsPerWrite {
+			rest.sent, rest.err = true, fmt.Errorf("not sent again: more than %d records of this batch were refused", maxRejectionsPerWrite)
+		}
+		add = append(add, rest)
+	}
+	w.insertAfter(c, add...)
 }
 
 // send performs one request with transient retries and returns the verdict of
@@ -389,6 +511,12 @@ func (w *Writer) send(ctx context.Context, body []byte, n int) (Verdict, error) 
 				return Verdict{}, fmt.Errorf("sending request: %w", ctx.Err())
 			}
 			lastErr = err
+			// The receiver may have restarted or the request may have
+			// reached it with no answer: its ticket, or a reset of its
+			// ticket counter, would go unseen, so a later "true" for a
+			// waiting ticket could be about this request's data.
+			// guard: preset-reset-on-transport-error tests=^TestWriter_TransportErrorDiscardsWaitingTickets$ pkgs=./internal/preset
+			w.resetSession(ctx, "transport error: "+err.Error())
 		} else {
 			v := w.p.Classify(status, respBody, n)
 			if v.Kind != KindRetry {

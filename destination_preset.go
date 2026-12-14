@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 
 	"github.com/conduitio-labs/conduit-connector-http/internal/httpcore"
@@ -138,6 +139,11 @@ func (d *Destination) openPreset(ctx context.Context, pin *httpcore.HostPin) err
 		return err
 	}
 	client := httpcore.NewClient(httpcore.ClientConfig{Timeout: d.config.RequestTimeout, Pin: pin})
+	// Indexer acknowledgment behind a load balancer needs every request of a
+	// channel to reach the same node; load balancers pin a client with a
+	// cookie, which a client without a jar drops. The jar is per destination
+	// and in memory.
+	client.Jar, _ = cookiejar.New(nil)
 	d.connectorID = sdk.ConnectorIDFromContext(ctx)
 	if d.connectorID == "" {
 		d.connectorID = testConnectorID

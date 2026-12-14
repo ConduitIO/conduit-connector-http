@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -77,6 +78,9 @@ type SplunkConfig struct {
 type Splunk struct {
 	cfg                         SplunkConfig
 	eventURL, ackURL, healthURL string
+
+	mu      sync.Mutex
+	channel string
 }
 
 // NewSplunk returns the splunk-hec preset.
@@ -95,6 +99,7 @@ func NewSplunk(cfg SplunkConfig) (*Splunk, error) {
 	base := strings.TrimRight(cfg.BaseURL, "/")
 	return &Splunk{
 		cfg:       cfg,
+		channel:   cfg.Channel,
 		eventURL:  base + "/services/collector/event",
 		ackURL:    base + "/services/collector/ack",
 		healthURL: base + "/services/collector/health",
@@ -102,7 +107,19 @@ func NewSplunk(cfg SplunkConfig) (*Splunk, error) {
 }
 
 // Channel returns the HEC channel GUID this preset sends on.
-func (s *Splunk) Channel() string { return s.cfg.Channel }
+func (s *Splunk) Channel() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.channel
+}
+
+// NewSession moves to a new channel GUID. HEC ack ids are per channel, so no
+// ack id of the old channel can be confused with one of the new.
+func (s *Splunk) NewSession() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.channel = newGUID()
+}
 
 func (s *Splunk) Name() string { return NameSplunkHEC }
 
@@ -184,7 +201,7 @@ func (s *Splunk) header(req *http.Request) {
 	req.Header.Set("Content-Type", "application/json")
 	// The channel is required for indexer acknowledgment and ignored
 	// otherwise, so it is always sent.
-	req.Header.Set("X-Splunk-Request-Channel", s.cfg.Channel)
+	req.Header.Set("X-Splunk-Request-Channel", s.Channel())
 }
 
 func (s *Splunk) NewRequest(ctx context.Context, body []byte) (*http.Request, error) {

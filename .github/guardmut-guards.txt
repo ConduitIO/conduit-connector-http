@@ -11,6 +11,9 @@ destination-unknown-outcome
 preset-async-needs-ticket
 preset-async-waits-for-confirmation
 preset-failed-index-in-range
+preset-resend-after-rejected
+preset-reset-on-transport-error
+preset-ticket-issued-once
 preset-written-only-when-confirmed
 splunk-event-number-codes
 webhook-2xx-after-ack
