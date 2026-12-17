@@ -57,7 +57,7 @@ type DestinationConfig struct {
 	Config
 
 	// URL is a Go template expression for the URL used in the HTTP request, using Go [templates](https://pkg.go.dev/text/template).
-	// The value provided to the template is [opencdc.Record](https://conduit.io/docs/using/opencdc-record),
+	// The value provided to the template is [opencdc.Record](https://conduitdata.io/docs/using/opencdc-record),
 	// so the template has access to all its fields (e.g. .Position, .Key, .Metadata, and so on). We also inject all template functions provided by [sprig](https://masterminds.github.io/sprig/)
 	// to make it easier to write templates.
 	URL string `json:"url" validate:"required"`
