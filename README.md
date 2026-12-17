@@ -317,8 +317,8 @@ The HTTP destination connector pushes data from upstream resources to an HTTP UR
 `params` and `headers` to the request, and sends it to the URL with the specified `method` from the `Configuration`. 
 
 Note: The request `Body` that will be sent is the value under `record.Payload.After`, if you want to change the format
-of that or manipulate the field in any way, please check our [Builtin Processors Docs](https://conduit.io/docs/processors/builtin/)
-, or check [Standalone Processors Docs](https://conduit.io/docs/processors/standalone/) if you'd like to build your own processor .
+of that or manipulate the field in any way, please check our [Builtin Processors Docs](https://conduitdata.io/docs/using/processors/builtin/)
+, or check [Standalone Processors Docs](https://conduitdata.io/docs/developing/processors/building) if you'd like to build your own processor .
 
 #### Record headers
 
@@ -640,8 +640,8 @@ The HTTP destination connector pushes data from upstream resources to an HTTP UR
 `params` and `headers` to the request, and sends it to the URL with the specified `method` from the `Configuration`. 
 
 Note: The request `Body` that will be sent is the value under `record.Payload.After`, if you want to change the format
-of that or manipulate the field in any way, please check our [Builtin Processors Docs](https://conduit.io/docs/processors/builtin/)
-, or check [Standalone Processors Docs](https://conduit.io/docs/processors/standalone/) if you'd like to build your own processor .
+of that or manipulate the field in any way, please check our [Builtin Processors Docs](https://conduitdata.io/docs/using/processors/builtin/)
+, or check [Standalone Processors Docs](https://conduitdata.io/docs/developing/processors/building) if you'd like to build your own processor .
 
 A record without `Payload.After` (a delete) has no body. With `method: DELETE` it is sent as a bodiless request, which
 is how a DELETE is normally addressed (put the id in the `url` template). With `POST`, `PUT` or `PATCH` such a request
@@ -735,8 +735,8 @@ pipelines:
           # URL is a Go template expression for the URL used in the HTTP
           # request, using Go [templates](https://pkg.go.dev/text/template). The
           # value provided to the template is
-          # [opencdc.Record](https://conduit.io/docs/using/opencdc-record), so
-          # the template has access to all its fields (e.g. .Position, .Key,
+          # [opencdc.Record](https://conduitdata.io/docs/using/opencdc-record),
+          # so the template has access to all its fields (e.g. .Position, .Key,
           # .Metadata, and so on). We also inject all template functions
           # provided by [sprig](https://masterminds.github.io/sprig/) to make it
           # easier to write templates.
