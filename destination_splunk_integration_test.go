@@ -63,6 +63,11 @@ func splunkEnv(t *testing.T) *splunkIT {
 	s.admin = &http.Client{Timeout: 2 * time.Minute, Transport: &http.Transport{
 		// The container's management port has a self-signed certificate.
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // test against a local container
+		// Every request opens its own connection. The search is a POST, which Go
+		// does not retry, and splunkd closes an idle management connection; the
+		// kill test sits idle on one for ~17s while it redelivers, then the next
+		// search met a closed connection and failed with EOF.
+		DisableKeepAlives: true,
 	}}
 	s.ensureToken(t, "conduit-it-ack", itTokenAck, true)
 	s.ensureToken(t, "conduit-it-noack", itTokenNoAck, false)
