@@ -16,6 +16,7 @@ package http
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -61,6 +62,37 @@ type jsPayload struct {
 type gojaContext struct {
 	runtime *goja.Runtime
 	fn      goja.Callable
+}
+
+// call runs the script function with args and returns when it does, or when
+// ctx is cancelled, whichever is first. goja does not look at a context, so a
+// script that loops, or just runs long, would otherwise hold Read (and with it
+// Teardown) until it finishes on its own: the SDK's Teardown waits for Read
+// after cancelling its context and gives up after 30 s without calling the
+// connector's Teardown. Interrupt makes the running script throw, which
+// surfaces here as ctx's error.
+func (c gojaContext) call(ctx context.Context, args ...goja.Value) (goja.Value, error) {
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(interrupted)
+		// Teardown liveness: without this a looping script outlives its ctx.
+		c.runtime.Interrupt(ctx.Err())
+	})
+	defer func() {
+		if !stop() {
+			// The interrupt is running or done; let it finish so
+			// ClearInterrupt cannot be followed by a stale Interrupt.
+			<-interrupted
+		}
+		c.runtime.ClearInterrupt()
+	}()
+
+	v, err := c.fn(goja.Undefined(), args...)
+	var ie *goja.InterruptedError
+	if errors.As(err, &ie) && ctx.Err() != nil {
+		return nil, fmt.Errorf("script interrupted: %w", ctx.Err())
+	}
+	return v, err
 }
 
 func (c gojaContext) addLogger(logger *zerolog.Logger) error {
@@ -117,8 +149,8 @@ func (r *jsRequestBuilder) build(
 		return nil, err
 	}
 
-	result, err := r.gojaCtx.fn(
-		goja.Undefined(),
+	result, err := r.gojaCtx.call(
+		ctx,
 		r.gojaCtx.runtime.ToValue(r.cfg),
 		r.gojaCtx.runtime.ToValue(previousResponseData),
 		r.gojaCtx.runtime.ToValue(position),
@@ -145,7 +177,7 @@ func (r *jsResponseParser) parse(ctx context.Context, responseBytes []byte) (*Re
 		return nil, err
 	}
 
-	result, err := r.gojaCtx.fn(goja.Undefined(), r.gojaCtx.runtime.ToValue(responseBytes))
+	result, err := r.gojaCtx.call(ctx, r.gojaCtx.runtime.ToValue(responseBytes))
 	if err != nil {
 		return nil, err
 	}
