@@ -25,6 +25,7 @@ import (
 	"time"
 
 	sdk "github.com/conduitio/conduit-connector-sdk"
+	"github.com/dop251/goja"
 )
 
 // The SDK's Teardown waits for the read-ahead goroutine (batching on) and any
@@ -214,5 +215,152 @@ func TestSource_Teardown_AfterFailedOpen(t *testing.T) {
 	}
 	if err := src.Open(ctx, nil); err == nil || errors.Is(err, context.Canceled) {
 		t.Fatalf("Open after Teardown must fail, got %v", err)
+	}
+}
+
+// TestSource_Open_TopLevelLoopInterrupted: the script's top-level code runs in
+// Open (newFunction), not in Read. A top-level loop must let Open return when
+// its ctx is cancelled, or the SDK's Teardown waits 30 s for Open and gives up
+// with sdk.source.reader_not_stopped while a goroutine spins until exit.
+func TestSource_Open_TopLevelLoopInterrupted(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, tc := range []struct{ name, param, script string }{
+		{"getRequestData", "script.getRequestData", "while (true) {}\nfunction getRequestData(cfg, prev, pos) {}\n"},
+		{"parseResponse", "script.parseResponse", "while (true) {}\nfunction parseResponse(bytes) {}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := filepath.Join(t.TempDir(), "top.js")
+			if err := os.WriteFile(script, []byte(tc.script), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := map[string]string{
+				"url":                srv.URL,
+				"validateConnection": "false",
+				tc.param:             script,
+				"sdk.batch.size":     "2",
+				"sdk.batch.delay":    "50ms",
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			src := NewSource()
+			if err := sdk.Util.ParseConfig(ctx, cfg, src.Config(), Connector.NewSpecification().SourceParams); err != nil {
+				t.Fatalf("configure: %v", err)
+			}
+			openErr := make(chan error, 1)
+			go func() { openErr <- src.Open(ctx, nil) }()
+
+			time.Sleep(300 * time.Millisecond) // let Open enter the script
+			cancel()
+
+			select {
+			case err := <-openErr:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Open returned %v, want context.Canceled", err)
+				}
+			case <-time.After(teardownBudget):
+				t.Fatal("Open did not return after its ctx was cancelled")
+			}
+
+			tctx, tcancel := context.WithTimeout(context.Background(), teardownBudget)
+			defer tcancel()
+			start := time.Now()
+			if err := src.Teardown(tctx); err != nil {
+				t.Fatalf("Teardown after %v: %v", time.Since(start), err)
+			}
+		})
+	}
+}
+
+// TestNewJSBuilders_TopLevelLoopInterrupted is the same without the SDK
+// middleware: constructing the builder/parser returns on ctx cancel.
+func TestNewJSBuilders_TopLevelLoopInterrupted(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "top.js")
+	if err := os.WriteFile(script, []byte("while (true) {}\nfunction getRequestData() {}\nfunction parseResponse() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	builders := map[string]func(context.Context) error{
+		"request": func(ctx context.Context) error {
+			_, err := newJSRequestBuilder(ctx, SourceConfig{}, script)
+			return err
+		},
+		"response": func(ctx context.Context) error {
+			_, err := newJSResponseParser(ctx, script)
+			return err
+		},
+	}
+	for name, build := range builders {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- build(ctx) }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("got %v, want context.DeadlineExceeded", err)
+				}
+			case <-time.After(teardownBudget):
+				t.Fatal("constructor did not return after ctx expired")
+			}
+		})
+	}
+}
+
+// TestRunInterruptible_RuntimeUsableAfterInterrupt: an interrupted call must
+// not leave the interrupt flag set, or every later call on the same runtime
+// (the next poll) would fail at once.
+func TestRunInterruptible_RuntimeUsableAfterInterrupt(t *testing.T) {
+	rt := goja.New()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := runInterruptible(ctx, rt, func() (goja.Value, error) {
+		return rt.RunString("while (true) {}")
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first call: got %v, want context.DeadlineExceeded", err)
+	}
+
+	v, err := runInterruptible(context.Background(), rt, func() (goja.Value, error) {
+		return rt.RunString("1 + 1")
+	})
+	if err != nil {
+		t.Fatalf("second call on the same runtime failed: %v", err)
+	}
+	if v.ToInteger() != 2 {
+		t.Fatalf("second call returned %v, want 2", v)
+	}
+}
+
+// TestRunInterruptible_StaleInterruptCleared: ctx is cancelled after the
+// script's last interruptible point (here: while no script code is running),
+// so goja never consumes the interrupt and it stays set on the runtime. This is
+// the race between a call finishing and its ctx being cancelled. Without
+// ClearInterrupt the next call, with a healthy ctx, fails at once with an
+// InterruptedError.
+func TestRunInterruptible_StaleInterruptCleared(t *testing.T) {
+	rt := goja.New()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := runInterruptible(ctx, rt, func() (goja.Value, error) {
+		cancel()
+		time.Sleep(100 * time.Millisecond) // the watcher applies the interrupt
+		return goja.Undefined(), nil
+	})
+	if err != nil {
+		t.Fatalf("first call: %v", err)
+	}
+
+	v, err := runInterruptible(context.Background(), rt, func() (goja.Value, error) {
+		return rt.RunString("1 + 1")
+	})
+	if err != nil {
+		t.Fatalf("call with a fresh ctx on the same runtime failed: %v", err)
+	}
+	if v.ToInteger() != 2 {
+		t.Fatalf("got %v, want 2", v)
 	}
 }
