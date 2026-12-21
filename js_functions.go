@@ -16,6 +16,7 @@ package http
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -63,6 +64,50 @@ type gojaContext struct {
 	fn      goja.Callable
 }
 
+// call runs the script function with args and returns when it does, or when
+// ctx is cancelled, whichever is first. See runInterruptible.
+func (c gojaContext) call(ctx context.Context, args ...goja.Value) (goja.Value, error) {
+	return runInterruptible(ctx, c.runtime, func() (goja.Value, error) {
+		return c.fn(goja.Undefined(), args...)
+	})
+}
+
+// runInterruptible runs run, which executes script code on rt, and makes it
+// stop when ctx is cancelled. goja does not look at a context, so a script that
+// loops, or just runs long, would otherwise hold its caller (Open or Read, and
+// with it Teardown) until it finishes on its own: the SDK's Teardown waits for
+// Open and Read after cancelling their context and gives up after 30 s without
+// calling the connector's Teardown. Interrupt makes the running script throw,
+// which surfaces here as ctx's error.
+//
+// Every place that runs script code on a runtime (the script's top level in
+// newFunction, and each call of its functions) must go through here. The
+// interrupt is cleared before returning, so it cannot poison a later call on
+// the same runtime, and the watcher cannot outlive the call.
+func runInterruptible(ctx context.Context, rt *goja.Runtime, run func() (goja.Value, error)) (goja.Value, error) {
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(interrupted)
+		// Teardown liveness: without this a looping script outlives its ctx.
+		rt.Interrupt(ctx.Err())
+	})
+	defer func() {
+		if !stop() {
+			// The interrupt is running or done; let it finish so
+			// ClearInterrupt cannot be followed by a stale Interrupt.
+			<-interrupted
+		}
+		rt.ClearInterrupt()
+	}()
+
+	v, err := run()
+	var ie *goja.InterruptedError
+	if errors.As(err, &ie) && ctx.Err() != nil {
+		return nil, fmt.Errorf("script interrupted: %w", ctx.Err())
+	}
+	return v, err
+}
+
 func (c gojaContext) addLogger(logger *zerolog.Logger) error {
 	if err := c.runtime.Set("logger", logger); err != nil {
 		return fmt.Errorf("failed to set logger: %w", err)
@@ -82,7 +127,7 @@ func newGojaContext(ctx context.Context, srcPath, fnName string) (*gojaContext, 
 		return nil, fmt.Errorf("failed reading file %v: %w", srcPath, err)
 	}
 
-	fn, err := newFunction(runtime, string(src), fnName)
+	fn, err := newFunction(ctx, runtime, string(src), fnName)
 	if err != nil {
 		return nil, fmt.Errorf("failed initializing function %q: %w", fnName, err)
 	}
@@ -117,8 +162,8 @@ func (r *jsRequestBuilder) build(
 		return nil, err
 	}
 
-	result, err := r.gojaCtx.fn(
-		goja.Undefined(),
+	result, err := r.gojaCtx.call(
+		ctx,
 		r.gojaCtx.runtime.ToValue(r.cfg),
 		r.gojaCtx.runtime.ToValue(previousResponseData),
 		r.gojaCtx.runtime.ToValue(position),
@@ -145,7 +190,7 @@ func (r *jsResponseParser) parse(ctx context.Context, responseBytes []byte) (*Re
 		return nil, err
 	}
 
-	result, err := r.gojaCtx.fn(goja.Undefined(), r.gojaCtx.runtime.ToValue(responseBytes))
+	result, err := r.gojaCtx.call(ctx, r.gojaCtx.runtime.ToValue(responseBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +234,7 @@ func newRuntime() (*goja.Runtime, error) {
 	return rt, nil
 }
 
-func newFunction(runtime *goja.Runtime, src string, fnName string) (goja.Callable, error) {
+func newFunction(ctx context.Context, runtime *goja.Runtime, src string, fnName string) (goja.Callable, error) {
 	if src == "" {
 		return nil, nil
 	}
@@ -199,7 +244,11 @@ func newFunction(runtime *goja.Runtime, src string, fnName string) (goja.Callabl
 		return nil, fmt.Errorf("failed to compile script: %w", err)
 	}
 
-	_, err = runtime.RunProgram(prg)
+	// The script's top-level code runs here, in Open, so it needs the same
+	// ctx interrupt as a call: a top-level loop must not outlive Open's ctx.
+	_, err = runInterruptible(ctx, runtime, func() (goja.Value, error) {
+		return runtime.RunProgram(prg)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to run program: %w", err)
 	}
