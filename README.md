@@ -30,6 +30,7 @@ pipelines:
     connectors:
       - id: example
         plugin: "http"
+        type: source
         settings:
           # AckTimeout is how long a request waits for its record to be
           # acknowledged before the source answers 503 (the record stays in
@@ -353,6 +354,7 @@ pipelines:
     connectors:
       - id: example
         plugin: "http"
+        type: source
         settings:
           # AckTimeout is how long a request waits for its record to be
           # acknowledged before the source answers 503 (the record stays in
@@ -731,6 +733,7 @@ pipelines:
     connectors:
       - id: example
         plugin: "http"
+        type: destination
         settings:
           # URL is a Go template expression for the URL used in the HTTP
           # request, using Go [templates](https://pkg.go.dev/text/template). The
